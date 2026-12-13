@@ -635,6 +635,8 @@ function createPinnedClay(config) {
   var clay;
   var url;
   var html;
+  // npm tarball omits dist/js; src/js/index.js is byte-identical to vendored dist.
+  var clayModulePath = '@rebble/clay/src/js/index.js';
 
   global.window = host.window;
   global.document = host.window.document;
@@ -645,14 +647,14 @@ function createPinnedClay(config) {
   };
 
   try {
-    Clay = load.loadWithStubs('@rebble/clay/dist/js/index.js', { message_keys: {} });
+    Clay = load.loadWithStubs(clayModulePath, { message_keys: {} });
     clay = new Clay(config, function() {
       window.__clay = this;
     });
     clay.registerComponent(component);
     url = clay.generateUrl();
   } finally {
-    load.clearModule('@rebble/clay/dist/js/index.js');
+    load.clearModule(clayModulePath);
     restoreGlobal('window', previous.window);
     restoreGlobal('document', previous.document);
     restoreGlobal('Pebble', previous.Pebble);
