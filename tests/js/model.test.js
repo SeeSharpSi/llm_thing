@@ -1248,6 +1248,19 @@ test('reasoning-summary rejection retries without summary but retains effort', f
   assert.deepEqual(harness.watch.responses, ['Answer']);
 });
 
+test('versioned base URLs use the correct path and payload for each API mode', function() {
+  ['auto', 'responses', 'messages', 'chat-completions'].forEach(function(mode) {
+    var harness = createHarness({ settings: { Endpoint: 'https://opencode.ai/zen/go/v1/?q=1', ApiMode: mode } });
+    harness.model.requestCompletion(99, 'Hi');
+    var xhr = FakeXMLHttpRequest.last();
+    var suffix = mode === 'auto' || mode === 'chat-completions' ? 'chat/completions' : mode;
+    assert.equal(xhr.url, 'https://opencode.ai/zen/go/v1/' + suffix + '?q=1');
+    var body = JSON.parse(xhr.body);
+    assert.ok(mode === 'responses' ? body.input : body.messages);
+    assert.equal(!!body.system, mode === 'messages');
+  });
+});
+
 test('official OpenAI Responses endpoint sets store false and encrypted_content', function() {
   var harness = createHarness({ settings: { Endpoint: 'https://api.openai.com/v1/responses', ShowThinking: true, MaxToolCalls: 0 } });
   harness.model.requestCompletion(38, 'Hi');

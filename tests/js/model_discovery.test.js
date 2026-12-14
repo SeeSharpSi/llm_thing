@@ -22,6 +22,7 @@ test.afterEach(function() {
 });
 
 test('derives model URLs and normalizes OpenAI model lists', function() {
+  assert.equal(discovery.deriveModelsUrl('https://opencode.ai/zen/go/v1/?q=1'), 'https://opencode.ai/zen/go/v1/models');
   assert.equal(discovery.deriveModelsUrl('https://api.openai.com/v1/responses'), 'https://api.openai.com/v1/models');
   assert.equal(discovery.deriveModelsUrl('https://example.test/openai/v1/chat/completions/'), 'https://example.test/openai/v1/models');
   assert.equal(discovery.deriveModelsUrl('https://example.test/v1/messages'), 'https://example.test/v1/models');

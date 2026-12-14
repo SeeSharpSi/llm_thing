@@ -201,6 +201,7 @@ function setPluginActionCatalogue() {
 
 function openConfiguration(currentSettings) {
   var configurationSettings = settings.extend(currentSettings, {});
+  configurationSettings.ModelListJson = '';
   if (memoryStore && memoryStore.listMemories) {
     try {
       configurationSettings.MemoriesJson = JSON.stringify(memoryStore.listMemories(memoryStore.MAX_MEMORIES));
@@ -242,6 +243,7 @@ Pebble.addEventListener('webviewclosed', function(e) {
   var settingsAction;
   var memoryJson;
   var memoryRecords;
+  var modelList;
 
   if (!e || !e.response) {
     settings.logDebug('configuration closed without response');
@@ -262,6 +264,9 @@ Pebble.addEventListener('webviewclosed', function(e) {
     settingsAction = settingsAction.value;
   }
   delete savedSettings.ConfigAction;
+  modelList = savedSettings.ModelListJson;
+  delete savedSettings.ModelListJson;
+  if (modelList && typeof modelList === 'object') { modelList = modelList.value; }
   if (savedSettings.MemoriesJson !== undefined) {
     memoryJson = savedSettings.MemoriesJson;
     if (memoryJson && typeof memoryJson === 'object' && memoryJson.value !== undefined) {
@@ -304,6 +309,11 @@ Pebble.addEventListener('webviewclosed', function(e) {
     modelDiscovery.refresh(normalizedSettings, function(result) {
       settings.logDebug('configuration model discovery count=' + result.models.length);
     });
+  } else if (modelList) {
+    try { modelList = JSON.parse(decodeURIComponent(modelList)); } catch (error) { modelList = null; }
+    if (Array.isArray(modelList) && modelList.length) {
+      modelDiscovery.refresh(normalizedSettings, function() {}, modelList);
+    }
   }
 });
 

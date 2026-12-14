@@ -18,6 +18,7 @@ module.exports = [
         "type": "input",
         "messageKey": "Endpoint",
         "label": "Endpoint URL",
+        "description": "Use a base URL ending in /v1 or a full API endpoint.",
         "defaultValue": "https://api.openai.com/v1/responses",
         "attributes": {
           "type": "url",
@@ -40,13 +41,19 @@ module.exports = [
         "label": "Model",
         "defaultValue": "gpt-4.1-mini",
         "placeholder": "gpt-4.1-mini",
-        "description": "Enter a model manually or choose a cached model. Save & Refresh Models saves settings, closes this page, and refreshes the list; reopen settings to choose updated models."
+        "description": "Refresh models here, choose a model, then tap Save Settings."
+      },
+      {
+        "type": "input",
+        "messageKey": "ModelListJson",
+        "defaultValue": "",
+        "attributes": { "type": "hidden" }
       },
       {
         "type": "select",
         "messageKey": "ApiMode",
         "label": "API Mode",
-        "description": "Auto infers the protocol from the configured endpoint suffix and, on exact HTTP 500, rotates across known protocol endpoints, remembering what works per provider and model. An explicit mode pins one protocol and disables rotation.",
+        "description": "Auto uses Chat Completions for /v1 base URLs or follows the full endpoint suffix. It tries other protocols on HTTP 500. Choose a mode to pin the protocol.",
         "defaultValue": "auto",
         "options": [
           {

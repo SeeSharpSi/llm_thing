@@ -25,7 +25,7 @@ module.exports = {
     var win = doc.defaultView || {};
     var textarea = root.querySelector('[data-settings-json]');
     var status = root.querySelector('[data-settings-status]');
-    var excludedKeys = ['ApiKey', 'ConfigAction', 'MemoriesJson'];
+    var excludedKeys = ['ApiKey', 'ConfigAction', 'MemoriesJson', 'ModelListJson'];
     var maxBytes = 512 * 1024;
     var clay = clayInstance || (utils && typeof utils.getAllItems === 'function' ? utils : null) || null;
 

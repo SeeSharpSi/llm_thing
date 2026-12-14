@@ -2741,6 +2741,13 @@ function finishToolCompletion(context, settings, conversation, toolDefinitions, 
 }
 
 function startCompletion(context, settings) {
+  // Resolve a versioned provider base before building prompts, tools or retries.
+  var base = /^(https?:\/\/[^\/?#\s]+(?:\/[^?#]*)?\/v\d+)\/*([?#].*)?$/i.exec(common.trim(settings.Endpoint));
+  if (base) {
+    settings = shallowCopySettings(settings);
+    var protocol = isExplicitApiMode(settings) ? endpointProtocol(settings) : 'chat';
+    settings.Endpoint = base[1] + CANONICAL_SUFFIX_BY_PROTOCOL[protocol] + (base[2] || '');
+  }
   var requestId = context.requestId;
   if (settings.PerformanceDiagnostics) { watch.startMetrics(requestId); }
   var userText = context.userText;

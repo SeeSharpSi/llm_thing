@@ -1,8 +1,5 @@
 var opencodeSession = require('./opencode_session');
 
-var MAX_MODELS = 500;
-var MAX_MODEL_ID_CHARS = 256;
-var MAX_TOTAL_MODEL_CHARS = 30000;
 var DISCOVERY_TIMEOUT_MS = 15000;
 var CACHE_KEY = 'llm_thing_model_list_cache_v1';
 var MAX_CACHE_ENTRIES = 8;
@@ -12,9 +9,10 @@ function trim(value) {
   return String(value === undefined || value === null ? '' : value).replace(/^\s+|\s+$/g, '');
 }
 
+// Clay serializes these helpers into its WebView. Keep them self-contained.
 function deriveModelsUrl(endpoint) {
-  var url = trim(endpoint).replace(/[?#].*$/, '').replace(/\/+$/, '');
-  var parts = /^(https?:\/\/[^\/?#]+)(\/.*)$/i.exec(url);
+  var url = String(endpoint || '').trim().replace(/[?#].*$/, '').replace(/\/+$/, '');
+  var parts = /^(https?:\/\/[^\/?#\s]+)(\/.*)$/i.exec(url);
   var path;
 
   if (!parts) {
@@ -22,6 +20,9 @@ function deriveModelsUrl(endpoint) {
   }
 
   path = parts[2];
+  if (/\/v[0-9]+$/i.test(path)) {
+    return url + '/models';
+  }
   if (/\/models$/i.test(path)) {
     return parts[1] + path;
   }
@@ -32,6 +33,9 @@ function deriveModelsUrl(endpoint) {
 }
 
 function normalizeModels(values) {
+  var MAX_MODELS = 500;
+  var MAX_MODEL_ID_CHARS = 256;
+  var MAX_TOTAL_MODEL_CHARS = 30000;
   var seen = {};
   var models = [];
   var totalChars = 0;
@@ -44,7 +48,13 @@ function normalizeModels(values) {
   }
 
   for (i = 0; i < values.length && models.length < MAX_MODELS; i += 1) {
-    id = trim(values[i] && typeof values[i] === 'object' ? values[i].id : values[i]);
+    var entry = values[i];
+    if (entry && typeof entry === 'object') {
+      if (entry.type === 'embedding' || entry.type === 'decision') { continue; }
+      entry = entry.id;
+    }
+    if (typeof entry !== 'string') { continue; }
+    id = entry.trim();
     seenKey = 'model:' + id;
     if (!id || id.length > MAX_MODEL_ID_CHARS || seen[seenKey]) {
       continue;
@@ -102,10 +112,10 @@ function getScope(settings) {
   var modelsUrl = deriveModelsUrl(endpoint);
 
   if (!endpoint) {
-    return { status: 'Enter an endpoint and save settings before refreshing models. Manual model entry remains available.' };
+    return { status: 'Enter an endpoint URL to refresh models.' };
   }
   if (!apiKey) {
-    return { status: 'Enter an API key and save settings before refreshing models. Manual model entry remains available.' };
+    return { status: 'Enter an API key to refresh models.' };
   }
   if (!modelsUrl) {
     return { status: 'Could not derive a models URL. Manual model entry remains available.' };
@@ -133,7 +143,7 @@ function readCache() {
       continue;
     }
     models = normalizeModels(record.models);
-    if (!models.length) {
+    if (!models.length && !record.status) {
       continue;
     }
     result.push({
@@ -154,8 +164,7 @@ function writeCache(records) {
 }
 
 function modelCountStatus(count) {
-  return count + (count === 1 ? ' cached model. ' : ' cached models. ') +
-    'Save & Refresh Models, then reopen settings to select the updated list.';
+  return count + (count === 1 ? ' cached model.' : ' cached models.');
 }
 
 function findCachedRecord(records, scope) {
@@ -183,7 +192,7 @@ function getCached(settings) {
   if (index === -1) {
     return {
       models: [],
-      status: 'No cached model list. Save & Refresh Models, then reopen settings. Manual model entry remains available.'
+      status: 'Refresh models to choose from a list or enter a custom model.'
     };
   }
   record = records[index];
@@ -208,24 +217,21 @@ function cacheRefreshResult(scope, result, callback) {
       models: normalizeModels(result.value.models),
       status: modelCountStatus(result.value.models.length)
     };
-  } else if (index !== -1) {
+  } else if (index !== -1 && records[index].models.length) {
     cached = records[index];
     status = 'Refresh failed: ' + result.value.status + ' Showing ' + cached.models.length +
-      (cached.models.length === 1 ? ' cached model. ' : ' cached models. ') +
-      'Reopen settings to use saved models.';
+      (cached.models.length === 1 ? ' cached model.' : ' cached models.');
     cached.status = status;
+  } else {
+    cached = { scope: scope, models: [], status: result.value.status };
   }
 
-  if (cached) {
-    if (index !== -1) {
-      records.splice(index, 1);
-    }
-    records.unshift(cached);
-    writeCache(records);
-    callback({ models: cached.models, status: cached.status });
-    return;
+  if (index !== -1) {
+    records.splice(index, 1);
   }
-  callback(result.value);
+  records.unshift(cached);
+  writeCache(records);
+  callback({ models: cached.models, status: cached.status });
 }
 
 function discover(settings, callback) {
@@ -257,11 +263,16 @@ function discover(settings, callback) {
     return null;
   }
 
-  request = new XMLHttpRequest();
-  request.open('GET', modelsUrl, true);
-  request.timeout = DISCOVERY_TIMEOUT_MS;
-  request.setRequestHeader('Authorization', 'Bearer ' + apiKey);
-  opencodeSession.applySessionHeader(request, modelsUrl);
+  try {
+    request = new XMLHttpRequest();
+    request.open('GET', modelsUrl, true);
+    request.timeout = DISCOVERY_TIMEOUT_MS;
+    request.setRequestHeader('Authorization', 'Bearer ' + apiKey);
+    opencodeSession.applySessionHeader(request, modelsUrl);
+  } catch (e) {
+    finish([], 'Check the endpoint URL and API key.');
+    return null;
+  }
   request.onload = function() {
     var models;
 
@@ -282,11 +293,12 @@ function discover(settings, callback) {
   request.ontimeout = function() {
     finish([], 'Loading models timed out. Manual entry remains available.');
   };
-  request.send();
+  request.onabort = function() { finish([], 'Model refresh canceled.'); };
+  try { request.send(); } catch (e) { finish([], 'Could not send the model request.'); }
   return request;
 }
 
-function refresh(settings, callback) {
+function refresh(settings, callback, inlineModels) {
   var scopeInfo = getScope(settings);
   var generation;
 
@@ -296,6 +308,13 @@ function refresh(settings, callback) {
   }
   generation = (refreshGenerations[scopeInfo.scope] || 0) + 1;
   refreshGenerations[scopeInfo.scope] = generation;
+  if (inlineModels) {
+    cacheRefreshResult(scopeInfo.scope, {
+      generation: generation,
+      value: { models: normalizeModels(inlineModels), status: 'Invalid model list.' }
+    }, callback);
+    return null;
+  }
   return discover(settings, function(value) {
     cacheRefreshResult(scopeInfo.scope, { value: value, generation: generation }, callback);
   });
@@ -303,6 +322,7 @@ function refresh(settings, callback) {
 
 module.exports = {
   deriveModelsUrl: deriveModelsUrl,
+  normalizeModels: normalizeModels,
   parseModels: parseModels,
   discover: discover,
   getCached: getCached,

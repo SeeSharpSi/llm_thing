@@ -5,6 +5,7 @@ var assert = require('node:assert/strict');
 var JSDOM = require('jsdom').JSDOM;
 var component = require('../../src/pkjs/model_selector_component');
 var clayConfig = require('../../src/pkjs/config');
+var FakeXHR = require('./helpers/fake_xhr');
 
 function createConfigItem(value) {
   var listeners = [];
@@ -63,6 +64,9 @@ function createItem(options) {
     }
   };
 
+  FakeXHR.reset();
+  dom.window.XMLHttpRequest = FakeXHR;
+  Object.assign(item, component.manipulator);
   component.initialize.call(item, null, clay);
   afterBuild.forEach(function(listener) { listener(); });
   dom.window.document.querySelector('.component-submit button').addEventListener('click', function() {
@@ -146,7 +150,7 @@ test('keeps saved custom model when preloaded list does not contain it', functio
   assert.equal(component.manipulator.get.call(item), 'provider-custom');
 });
 
-test('endpoint changes invalidate models and Save & Refresh submits the explicit refresh flow', function() {
+test('refresh uses the edited endpoint and never submits the settings form', function() {
   var item = createItem({
     endpoint: 'https://old.example/v1/responses',
     apiKey: 'test-secret',
@@ -154,29 +158,55 @@ test('endpoint changes invalidate models and Save & Refresh submits the explicit
   });
   var select = item.root.querySelector('[data-model-select]');
 
-  item.endpoint.setValue('https://new.example/v1/responses');
+  setValue(item, 'old-model');
+  item.endpoint.setValue('https://opencode.ai/zen/go/v1');
   assert.equal(select.disabled, true);
-  assert.match(item.root.querySelector('[data-model-status]').textContent, /Save & Refresh Models/);
-  assert.match(item.root.querySelector('[data-model-status]').textContent, /reopen settings/);
-
+  assert.equal(item.root.querySelector('[data-model-custom]').value, 'old-model');
   click(item, '[data-model-load]');
-  assert.equal(item.root.querySelector('[data-model-load]').textContent, 'Save & Refresh Models');
-  assert.equal(item.reloadModelsItem.get(), 'reload_models');
-  assert.equal(item.submitCount(), 1);
+  assert.equal(item.reloadModelsItem.get(), '');
+  assert.equal(item.submitCount(), 0);
   assert.equal(item.root.querySelector('[data-model-load]').disabled, true);
-  assert.equal(item.root.querySelector('[data-model-status]').textContent,
-    'Saving settings and refreshing models. Reopen settings to select the updated list.');
+  var xhr = FakeXHR.last();
+  assert.equal(xhr.url, 'https://opencode.ai/zen/go/v1/models');
+  assert.deepEqual(xhr.headers, { Authorization: 'Bearer test-secret' });
+  xhr.respond(200, { data: [{ id: 'test' }, { id: 'embed', type: 'embedding' }, { id: 'test' }] });
+  assert.equal(select.disabled, false);
+  assert.deepEqual(Array.from(select.options, o => o.value), ['', 'test']);
+  assert.equal(item.currentModel, 'old-model');
+  assert.equal(item.submitCount(), 0);
 });
 
-test('manual entry and reopen-after-refresh instructions are available without a model list', function() {
+test('credential changes abort stale requests and errors preserve the last good list', function() {
+  var item = createItem({ endpoint: 'https://example.test/v1', apiKey: 'first' });
+  click(item, '[data-model-load]');
+  var stale = FakeXHR.last();
+  item.apiKey.setValue('second');
+  assert.ok(stale.aborted);
+  click(item, '[data-model-load]');
+  FakeXHR.last().respond(200, { data: ['current'] });
+  stale.respond(200, { data: ['stale'] });
+  click(item, '[data-model-load]');
+  FakeXHR.last().respond(401, 'private response');
+  assert.match(item.root.querySelector('[data-model-status]').textContent, /401.*Previous list kept/);
+  assert.equal(item.root.querySelector('[data-model-select]').options[1].value, 'current');
+  assert.equal(item.root.querySelector('[data-model-load]').disabled, false);
+  click(item, '[data-model-load]');
+  FakeXHR.last().networkError();
+  assert.equal(item.submitCount(), 0);
+  click(item, '[data-model-phone]');
+  assert.equal(item.reloadModelsItem.get(), 'reload_models');
+  assert.equal(item.submitCount(), 1);
+});
+
+test('manual entry remains available without a model list', function() {
   var item = createItem();
   var customInput = item.root.querySelector('[data-model-custom]');
   var select = item.root.querySelector('[data-model-select]');
 
   assert.equal(select.disabled, true);
   assert.equal(customInput.parentNode.style.display, 'block');
-  assert.match(component.defaults.description, /reopen settings/i);
-  assert.match(JSON.stringify(clayConfig), /Save & Refresh Models.*reopen settings/i);
+  assert.match(component.defaults.description, /custom model/i);
+  assert.doesNotMatch(JSON.stringify(clayConfig), /Save & Refresh Models/);
   customInput.value = 'manual-provider-model';
   customInput.dispatchEvent(new item.window.Event('input', { bubbles: true }));
   assert.equal(component.manipulator.get.call(item), 'manual-provider-model');

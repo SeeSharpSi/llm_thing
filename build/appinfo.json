@@ -4,9 +4,9 @@
     "sdkVersion": "3",
     "enableMultiJS": true,
     "capabilities": [
-        "location",
         "configurable",
-        "health"
+        "health",
+        "location"
     ],
     "usesPermissions": [
         "Internet",
@@ -113,7 +113,8 @@
         "PastChatRows": 10082,
         "SettingsError": 10083,
         "StreamResponses": 10084,
-        "PerformanceDiagnostics": 10085
+        "PerformanceDiagnostics": 10085,
+        "ModelListJson": 10086
     },
     "resources": {
         "media": [
@@ -131,7 +132,7 @@
     "name": "llm_thing",
     "shortName": "LLM Thing",
     "longName": "LLM Thing",
-    "versionLabel": "0.3.2",
+    "versionLabel": "0.3.3",
     "companyName": "SilasT",
     "manifestVersion": 2,
     "appKeys": {
@@ -220,6 +221,7 @@
         "PastChatRows": 10082,
         "SettingsError": 10083,
         "StreamResponses": 10084,
-        "PerformanceDiagnostics": 10085
+        "PerformanceDiagnostics": 10085,
+        "ModelListJson": 10086
     }
 }

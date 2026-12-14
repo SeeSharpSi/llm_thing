@@ -297,6 +297,7 @@
 	
 	function openConfiguration(currentSettings) {
 	  var configurationSettings = settings.extend(currentSettings, {});
+	  configurationSettings.ModelListJson = '';
 	  if (memoryStore && memoryStore.listMemories) {
 	    try {
 	      configurationSettings.MemoriesJson = JSON.stringify(memoryStore.listMemories(memoryStore.MAX_MEMORIES));
@@ -338,6 +339,7 @@
 	  var settingsAction;
 	  var memoryJson;
 	  var memoryRecords;
+	  var modelList;
 	
 	  if (!e || !e.response) {
 	    settings.logDebug('configuration closed without response');
@@ -358,6 +360,9 @@
 	    settingsAction = settingsAction.value;
 	  }
 	  delete savedSettings.ConfigAction;
+	  modelList = savedSettings.ModelListJson;
+	  delete savedSettings.ModelListJson;
+	  if (modelList && typeof modelList === 'object') { modelList = modelList.value; }
 	  if (savedSettings.MemoriesJson !== undefined) {
 	    memoryJson = savedSettings.MemoriesJson;
 	    if (memoryJson && typeof memoryJson === 'object' && memoryJson.value !== undefined) {
@@ -400,6 +405,11 @@
 	    modelDiscovery.refresh(normalizedSettings, function(result) {
 	      settings.logDebug('configuration model discovery count=' + result.models.length);
 	    });
+	  } else if (modelList) {
+	    try { modelList = JSON.parse(decodeURIComponent(modelList)); } catch (error) { modelList = null; }
+	    if (Array.isArray(modelList) && modelList.length) {
+	      modelDiscovery.refresh(normalizedSettings, function() {}, modelList);
+	    }
 	  }
 	});
 	
@@ -541,7 +551,7 @@
 /* 5 */
 /***/ (function(module, exports) {
 
-	module.exports = {"ApiKey":10011,"ApiMode":10021,"ApprovalCancel":10076,"ApprovalDecision":10075,"ApprovalDetail":10074,"ApprovalId":10072,"ApprovalRequest":10071,"ApprovalTitle":10073,"BackgroundColor":10049,"BoldTextColor":10051,"BuzzStrength":10026,"ChatReset":10031,"ConfigAction":10033,"Endpoint":10010,"FontSize":10024,"GeolocationToolEnabled":10018,"HealthAverageScope":10059,"HealthEndUnix":10057,"HealthQueryMask":10058,"HealthSessionOffset":10060,"HealthStartUnix":10056,"HealthSummaryError":10055,"HealthSummaryJson":10054,"HealthSummaryRequest":10053,"HealthToolEnabled":10052,"MaxOutputTokens":10022,"MaxToolCalls":10020,"McpDiscoveryTimeoutMs":10078,"McpServersJson":10025,"MemoriesJson":10064,"Model":10012,"PastChatDelete":10041,"PastChatDeleted":10042,"PastChatLoad":10040,"PastChatRows":10082,"PastChatTextChunk":10044,"PastChatTextDone":10045,"PastChatTextReset":10043,"PastChatsDone":10038,"PastChatsError":10039,"PastChatsItemId":10036,"PastChatsItemTitle":10037,"PastChatsRequest":10034,"PastChatsReset":10035,"PastPacketIndex":10081,"PastTransferCancel":10080,"PastTransferId":10079,"PebbleMemoryToolEnabled":10063,"PerformanceDiagnostics":10085,"PluginActionsJson":10070,"PluginSourcesJson":10069,"PreserveChats":10032,"ProgressAppend":10009,"ProgressDetail":10027,"ProgressHistory":10028,"ProgressInputContextSize":10029,"ProgressOutputContextSize":10030,"ProgressReset":10008,"ProgressText":10007,"PromptBackgroundColor":10050,"ReasoningEffort":10023,"RequestCancel":10066,"RequestId":10000,"RequestRetry":10067,"RequestText":10001,"RequestTimeoutMs":10062,"ResponseChunk":10002,"ResponseChunkIndex":10003,"ResponseDone":10004,"ResponseError":10005,"ResponseReset":10006,"RetryAvailable":10068,"ScrollLines":10047,"SettingsError":10083,"ShowInputContextSize":10015,"ShowOutputContextSize":10016,"ShowThinking":10014,"SleepToolEnabled":10077,"SpeakerFeedbackEnabled":10065,"StartDictationQuickLaunch":10046,"StreamResponses":10084,"SystemPrompt":10013,"TextColor":10048,"TimelineToolEnabled":10019,"TouchScrollEnabled":10061,"WebSearchEnabled":10017}
+	module.exports = {"ApiKey":10011,"ApiMode":10021,"ApprovalCancel":10076,"ApprovalDecision":10075,"ApprovalDetail":10074,"ApprovalId":10072,"ApprovalRequest":10071,"ApprovalTitle":10073,"BackgroundColor":10049,"BoldTextColor":10051,"BuzzStrength":10026,"ChatReset":10031,"ConfigAction":10033,"Endpoint":10010,"FontSize":10024,"GeolocationToolEnabled":10018,"HealthAverageScope":10059,"HealthEndUnix":10057,"HealthQueryMask":10058,"HealthSessionOffset":10060,"HealthStartUnix":10056,"HealthSummaryError":10055,"HealthSummaryJson":10054,"HealthSummaryRequest":10053,"HealthToolEnabled":10052,"MaxOutputTokens":10022,"MaxToolCalls":10020,"McpDiscoveryTimeoutMs":10078,"McpServersJson":10025,"MemoriesJson":10064,"Model":10012,"ModelListJson":10086,"PastChatDelete":10041,"PastChatDeleted":10042,"PastChatLoad":10040,"PastChatRows":10082,"PastChatTextChunk":10044,"PastChatTextDone":10045,"PastChatTextReset":10043,"PastChatsDone":10038,"PastChatsError":10039,"PastChatsItemId":10036,"PastChatsItemTitle":10037,"PastChatsRequest":10034,"PastChatsReset":10035,"PastPacketIndex":10081,"PastTransferCancel":10080,"PastTransferId":10079,"PebbleMemoryToolEnabled":10063,"PerformanceDiagnostics":10085,"PluginActionsJson":10070,"PluginSourcesJson":10069,"PreserveChats":10032,"ProgressAppend":10009,"ProgressDetail":10027,"ProgressHistory":10028,"ProgressInputContextSize":10029,"ProgressOutputContextSize":10030,"ProgressReset":10008,"ProgressText":10007,"PromptBackgroundColor":10050,"ReasoningEffort":10023,"RequestCancel":10066,"RequestId":10000,"RequestRetry":10067,"RequestText":10001,"RequestTimeoutMs":10062,"ResponseChunk":10002,"ResponseChunkIndex":10003,"ResponseDone":10004,"ResponseError":10005,"ResponseReset":10006,"RetryAvailable":10068,"ScrollLines":10047,"SettingsError":10083,"ShowInputContextSize":10015,"ShowOutputContextSize":10016,"ShowThinking":10014,"SleepToolEnabled":10077,"SpeakerFeedbackEnabled":10065,"StartDictationQuickLaunch":10046,"StreamResponses":10084,"SystemPrompt":10013,"TextColor":10048,"TimelineToolEnabled":10019,"TouchScrollEnabled":10061,"WebSearchEnabled":10017}
 
 /***/ }),
 /* 6 */
@@ -567,6 +577,7 @@
 	        "type": "input",
 	        "messageKey": "Endpoint",
 	        "label": "Endpoint URL",
+	        "description": "Use a base URL ending in /v1 or a full API endpoint.",
 	        "defaultValue": "https://api.openai.com/v1/responses",
 	        "attributes": {
 	          "type": "url",
@@ -589,13 +600,19 @@
 	        "label": "Model",
 	        "defaultValue": "gpt-4.1-mini",
 	        "placeholder": "gpt-4.1-mini",
-	        "description": "Enter a model manually or choose a cached model. Save & Refresh Models saves settings, closes this page, and refreshes the list; reopen settings to choose updated models."
+	        "description": "Refresh models here, choose a model, then tap Save Settings."
+	      },
+	      {
+	        "type": "input",
+	        "messageKey": "ModelListJson",
+	        "defaultValue": "",
+	        "attributes": { "type": "hidden" }
 	      },
 	      {
 	        "type": "select",
 	        "messageKey": "ApiMode",
 	        "label": "API Mode",
-	        "description": "Auto infers the protocol from the configured endpoint suffix and, on exact HTTP 500, rotates across known protocol endpoints, remembering what works per provider and model. An explicit mode pins one protocol and disables rotation.",
+	        "description": "Auto uses Chat Completions for /v1 base URLs or follows the full endpoint suffix. It tries other protocols on HTTP 500. Choose a mode to pin the protocol.",
 	        "defaultValue": "auto",
 	        "options": [
 	          {
@@ -1104,7 +1121,7 @@
 	    var win = doc.defaultView || {};
 	    var textarea = root.querySelector('[data-settings-json]');
 	    var status = root.querySelector('[data-settings-status]');
-	    var excludedKeys = ['ApiKey', 'ConfigAction', 'MemoriesJson'];
+	    var excludedKeys = ['ApiKey', 'ConfigAction', 'MemoriesJson', 'ModelListJson'];
 	    var maxBytes = 512 * 1024;
 	    var clay = clayInstance || (utils && typeof utils.getAllItems === 'function' ? utils : null) || null;
 	
@@ -2984,9 +3001,6 @@
 
 	var opencodeSession = __webpack_require__(14);
 	
-	var MAX_MODELS = 500;
-	var MAX_MODEL_ID_CHARS = 256;
-	var MAX_TOTAL_MODEL_CHARS = 30000;
 	var DISCOVERY_TIMEOUT_MS = 15000;
 	var CACHE_KEY = 'llm_thing_model_list_cache_v1';
 	var MAX_CACHE_ENTRIES = 8;
@@ -2996,9 +3010,10 @@
 	  return String(value === undefined || value === null ? '' : value).replace(/^\s+|\s+$/g, '');
 	}
 	
+	// Clay serializes these helpers into its WebView. Keep them self-contained.
 	function deriveModelsUrl(endpoint) {
-	  var url = trim(endpoint).replace(/[?#].*$/, '').replace(/\/+$/, '');
-	  var parts = /^(https?:\/\/[^\/?#]+)(\/.*)$/i.exec(url);
+	  var url = String(endpoint || '').trim().replace(/[?#].*$/, '').replace(/\/+$/, '');
+	  var parts = /^(https?:\/\/[^\/?#\s]+)(\/.*)$/i.exec(url);
 	  var path;
 	
 	  if (!parts) {
@@ -3006,6 +3021,9 @@
 	  }
 	
 	  path = parts[2];
+	  if (/\/v[0-9]+$/i.test(path)) {
+	    return url + '/models';
+	  }
 	  if (/\/models$/i.test(path)) {
 	    return parts[1] + path;
 	  }
@@ -3016,6 +3034,9 @@
 	}
 	
 	function normalizeModels(values) {
+	  var MAX_MODELS = 500;
+	  var MAX_MODEL_ID_CHARS = 256;
+	  var MAX_TOTAL_MODEL_CHARS = 30000;
 	  var seen = {};
 	  var models = [];
 	  var totalChars = 0;
@@ -3028,7 +3049,13 @@
 	  }
 	
 	  for (i = 0; i < values.length && models.length < MAX_MODELS; i += 1) {
-	    id = trim(values[i] && typeof values[i] === 'object' ? values[i].id : values[i]);
+	    var entry = values[i];
+	    if (entry && typeof entry === 'object') {
+	      if (entry.type === 'embedding' || entry.type === 'decision') { continue; }
+	      entry = entry.id;
+	    }
+	    if (typeof entry !== 'string') { continue; }
+	    id = entry.trim();
 	    seenKey = 'model:' + id;
 	    if (!id || id.length > MAX_MODEL_ID_CHARS || seen[seenKey]) {
 	      continue;
@@ -3086,10 +3113,10 @@
 	  var modelsUrl = deriveModelsUrl(endpoint);
 	
 	  if (!endpoint) {
-	    return { status: 'Enter an endpoint and save settings before refreshing models. Manual model entry remains available.' };
+	    return { status: 'Enter an endpoint URL to refresh models.' };
 	  }
 	  if (!apiKey) {
-	    return { status: 'Enter an API key and save settings before refreshing models. Manual model entry remains available.' };
+	    return { status: 'Enter an API key to refresh models.' };
 	  }
 	  if (!modelsUrl) {
 	    return { status: 'Could not derive a models URL. Manual model entry remains available.' };
@@ -3117,7 +3144,7 @@
 	      continue;
 	    }
 	    models = normalizeModels(record.models);
-	    if (!models.length) {
+	    if (!models.length && !record.status) {
 	      continue;
 	    }
 	    result.push({
@@ -3138,8 +3165,7 @@
 	}
 	
 	function modelCountStatus(count) {
-	  return count + (count === 1 ? ' cached model. ' : ' cached models. ') +
-	    'Save & Refresh Models, then reopen settings to select the updated list.';
+	  return count + (count === 1 ? ' cached model.' : ' cached models.');
 	}
 	
 	function findCachedRecord(records, scope) {
@@ -3167,7 +3193,7 @@
 	  if (index === -1) {
 	    return {
 	      models: [],
-	      status: 'No cached model list. Save & Refresh Models, then reopen settings. Manual model entry remains available.'
+	      status: 'Refresh models to choose from a list or enter a custom model.'
 	    };
 	  }
 	  record = records[index];
@@ -3192,24 +3218,21 @@
 	      models: normalizeModels(result.value.models),
 	      status: modelCountStatus(result.value.models.length)
 	    };
-	  } else if (index !== -1) {
+	  } else if (index !== -1 && records[index].models.length) {
 	    cached = records[index];
 	    status = 'Refresh failed: ' + result.value.status + ' Showing ' + cached.models.length +
-	      (cached.models.length === 1 ? ' cached model. ' : ' cached models. ') +
-	      'Reopen settings to use saved models.';
+	      (cached.models.length === 1 ? ' cached model.' : ' cached models.');
 	    cached.status = status;
+	  } else {
+	    cached = { scope: scope, models: [], status: result.value.status };
 	  }
 	
-	  if (cached) {
-	    if (index !== -1) {
-	      records.splice(index, 1);
-	    }
-	    records.unshift(cached);
-	    writeCache(records);
-	    callback({ models: cached.models, status: cached.status });
-	    return;
+	  if (index !== -1) {
+	    records.splice(index, 1);
 	  }
-	  callback(result.value);
+	  records.unshift(cached);
+	  writeCache(records);
+	  callback({ models: cached.models, status: cached.status });
 	}
 	
 	function discover(settings, callback) {
@@ -3241,11 +3264,16 @@
 	    return null;
 	  }
 	
-	  request = new XMLHttpRequest();
-	  request.open('GET', modelsUrl, true);
-	  request.timeout = DISCOVERY_TIMEOUT_MS;
-	  request.setRequestHeader('Authorization', 'Bearer ' + apiKey);
-	  opencodeSession.applySessionHeader(request, modelsUrl);
+	  try {
+	    request = new XMLHttpRequest();
+	    request.open('GET', modelsUrl, true);
+	    request.timeout = DISCOVERY_TIMEOUT_MS;
+	    request.setRequestHeader('Authorization', 'Bearer ' + apiKey);
+	    opencodeSession.applySessionHeader(request, modelsUrl);
+	  } catch (e) {
+	    finish([], 'Check the endpoint URL and API key.');
+	    return null;
+	  }
 	  request.onload = function() {
 	    var models;
 	
@@ -3266,11 +3294,12 @@
 	  request.ontimeout = function() {
 	    finish([], 'Loading models timed out. Manual entry remains available.');
 	  };
-	  request.send();
+	  request.onabort = function() { finish([], 'Model refresh canceled.'); };
+	  try { request.send(); } catch (e) { finish([], 'Could not send the model request.'); }
 	  return request;
 	}
 	
-	function refresh(settings, callback) {
+	function refresh(settings, callback, inlineModels) {
 	  var scopeInfo = getScope(settings);
 	  var generation;
 	
@@ -3280,6 +3309,13 @@
 	  }
 	  generation = (refreshGenerations[scopeInfo.scope] || 0) + 1;
 	  refreshGenerations[scopeInfo.scope] = generation;
+	  if (inlineModels) {
+	    cacheRefreshResult(scopeInfo.scope, {
+	      generation: generation,
+	      value: { models: normalizeModels(inlineModels), status: 'Invalid model list.' }
+	    }, callback);
+	    return null;
+	  }
 	  return discover(settings, function(value) {
 	    cacheRefreshResult(scopeInfo.scope, { value: value, generation: generation }, callback);
 	  });
@@ -3287,6 +3323,7 @@
 	
 	module.exports = {
 	  deriveModelsUrl: deriveModelsUrl,
+	  normalizeModels: normalizeModels,
 	  parseModels: parseModels,
 	  discover: discover,
 	  getCached: getCached,
@@ -3382,19 +3419,22 @@
 /***/ (function(module, exports, __webpack_require__) {
 
 	var settingsTheme = __webpack_require__(16);
+	var discovery = __webpack_require__(13);
 	
 	module.exports = {
 	  name: 'model_selector',
-	  template: '<div class="component component-model-selector"><span class="model-selector-label">{{{label}}}</span><div class="model-selector-controls"><button type="button" data-model-load>Save &amp; Refresh Models</button><select data-model-select disabled><option value="">Load models to choose</option></select></div><label class="model-selector-custom" data-model-custom-row><span>Custom model</span><input type="text" data-model-custom placeholder="{{placeholder}}" /></label><div class="model-selector-status" data-model-status>{{{description}}}</div><input data-manipulator-target type="hidden" /></div>',
+	  template: '<div class="component component-model-selector"><span class="model-selector-label">{{{label}}}</span><div class="model-selector-controls"><button type="button" data-model-load>Refresh Models</button><select aria-label="Available models" data-model-select disabled><option value="">Load models to choose</option></select></div><label class="model-selector-custom" data-model-custom-row><span>Custom model</span><input type="text" data-model-custom placeholder="{{placeholder}}" /></label><div role="status" aria-live="polite" class="model-selector-status" data-model-status>{{{description}}}</div><button type="button" data-model-phone style="display:none">Save &amp; load via phone (closes settings)</button><input data-manipulator-target type="hidden" /></div>',
 	  style: settingsTheme + '.component-model-selector{padding:.9rem 1rem}.component-model-selector .model-selector-label{display:block;margin-bottom:.5rem;color:#f2f5f8;font-size:.94rem}.component-model-selector .model-selector-controls{display:flex;align-items:stretch;gap:.5rem}.component-model-selector button{flex:0 0 auto;min-width:8.25rem;min-height:44px;margin:0;padding:.55rem .75rem;background:#263648;border:1px solid #52657b;border-radius:.4rem;color:#f5f7fa;font:inherit;font-weight:600;text-transform:none}.component-model-selector button:disabled{opacity:.55}.component-model-selector select,.component-model-selector input{box-sizing:border-box;width:100%;min-height:44px;padding:.55rem .65rem;background:#0f1822;border:1px solid #405064;border-radius:.4rem;color:#f5f7fa;font:inherit}.component-model-selector select{min-width:0;flex:1 1 auto}.component-model-selector select:focus,.component-model-selector input:focus,.component-model-selector button:focus{border-color:#f0a94b;box-shadow:0 0 0 2px rgba(240,169,75,.25);outline:0}.component-model-selector input::-webkit-input-placeholder{color:#8492a2}.component-model-selector input::placeholder{color:#8492a2;opacity:1}.component-model-selector .model-selector-custom{display:block;margin-top:.65rem;padding:0}.component-model-selector .model-selector-custom span{display:block;margin-bottom:.3rem;color:#aeb9c7;font-size:.8rem}.component-model-selector .model-selector-status{min-height:1.05rem;margin-top:.5rem;color:#aeb9c7;font-size:.78rem;line-height:1.4}@media(max-width:34rem){.component-model-selector .model-selector-controls{display:block}.component-model-selector .model-selector-controls button{width:100%;margin-bottom:.5rem}.component-model-selector .model-selector-controls select{display:block;width:100%}}',
 	  defaults: {
 	    label: 'Model',
 	    placeholder: 'gpt-4.1-mini',
-	    description: 'Enter a model manually, or save and refresh the list. Reopen settings to choose refreshed models.',
+	    description: 'Refresh models to choose from a list or enter a custom model.',
 	    modelsEncoded: '',
 	    modelsStatus: ''
 	  },
 	  manipulator: {
+	    deriveModelsUrl: discovery.deriveModelsUrl,
+	    normalizeModels: discovery.normalizeModels,
 	    get: function() {
 	      return this.currentModel || '';
 	    },
@@ -3419,6 +3459,9 @@
 	    var customRow = root.querySelector('[data-model-custom-row]');
 	    var customInput = root.querySelector('[data-model-custom]');
 	    var status = root.querySelector('[data-model-status]');
+	    var phoneButton = root.querySelector('[data-model-phone]');
+	    var active = null;
+	    var listField;
 	
 	    function trim(value) {
 	      return String(value === undefined || value === null ? '' : value).replace(/^\s+|\s+$/g, '');
@@ -3436,7 +3479,7 @@
 	      }
 	      option = root.ownerDocument.createElement('option');
 	      option.value = '';
-	      option.textContent = 'Refresh and reopen settings to choose';
+	      option.textContent = 'Load models to choose';
 	      select.appendChild(option);
 	      select.disabled = true;
 	      select.value = '';
@@ -3495,27 +3538,86 @@
 	    };
 	
 	    item.invalidateModels = function(message) {
+	      var previous = active;
+	      active = null;
+	      if (previous) { previous.abort(); }
+	      if (listField) { listField.set(''); }
+	      phoneButton.style.display = 'none';
 	      loadButton.disabled = false;
+	      loadButton.textContent = 'Refresh Models';
 	      clearSelect();
+	      item.setModel(item.currentModel, true);
 	      if (message) {
 	        setStatus(message);
 	      }
 	    };
 	
 	    item.reloadModels = function() {
-	      var configActionItem = clay && clay.getItemByMessageKey && clay.getItemByMessageKey('ConfigAction');
-	      var submitButton = root.ownerDocument.querySelector('.component-submit button');
-	
-	      if (!configActionItem || !submitButton) {
-	        setStatus('Save settings and reopen them to refresh models.');
+	      var endpoint = clay.getItemByMessageKey('Endpoint');
+	      var key = clay.getItemByMessageKey('ApiKey');
+	      var url = item.deriveModelsUrl(endpoint.get());
+	      var credential = trim(key.get());
+	      var request = null;
+	      if (active) { return; }
+	      if (!url || !credential) {
+	        setStatus(!url ? 'Enter a base URL ending in /v1 or a full API endpoint.' : 'Enter an API key first.');
 	        return;
 	      }
+	      function finish(message, fallback) {
+	        if (active !== request) { return false; }
+	        active = null;
+	        loadButton.disabled = false;
+	        loadButton.textContent = 'Refresh Models';
+	        phoneButton.style.display = fallback ? 'block' : 'none';
+	        if (message) { setStatus(message + (select.disabled ? '' : ' Previous list kept.')); }
+	        return true;
+	      }
+	      phoneButton.style.display = 'none';
 	      loadButton.disabled = true;
-	      setStatus('Saving settings and refreshing models. Reopen settings to select the updated list.');
-	      configActionItem.set('reload_models');
-	      submitButton.click();
+	      loadButton.textContent = 'Loading...';
+	      setStatus('Fetching available models...');
+	      try {
+	        request = new root.ownerDocument.defaultView.XMLHttpRequest();
+	        active = request;
+	        request.open('GET', url, true);
+	        request.timeout = 15000;
+	        request.setRequestHeader('Authorization', 'Bearer ' + credential);
+	        request.onload = function() {
+	          var models;
+	          if (active !== request) { return; }
+	          if (url !== item.deriveModelsUrl(endpoint.get()) || credential !== trim(key.get())) {
+	            item.invalidateModels('Endpoint or key changed. Refresh models again.');
+	            return;
+	          }
+	          if (request.status < 200 || request.status >= 300) {
+	            finish('HTTP ' + request.status + (request.status === 401 || request.status === 403 ?
+	              ': Check the API key and account access.' : ': Check the endpoint and try again.'));
+	            return;
+	          }
+	          try { models = item.normalizeModels(JSON.parse(request.responseText).data); }
+	          catch (e) { finish('Expected a JSON model list. Check the endpoint.'); return; }
+	          if (!models.length) { finish('No chat models found. Enter a custom model.'); return; }
+	          finish();
+	          item.renderModels(models);
+	          if (listField) { listField.set(encodeURIComponent(JSON.stringify(models))); }
+	          if (!select.value) { setStatus(models.length + ' available. Choose a model or keep the custom entry.'); }
+	        };
+	        request.onerror = function() { finish('Cannot reach the provider from settings. Check the URL or load via phone and reopen settings.', true); };
+	        request.ontimeout = function() { finish('Model request timed out. Try again.', true); };
+	        request.onabort = function() { finish('Refresh canceled.'); };
+	        request.send();
+	      } catch (e) {
+	        finish('Cannot start refresh. Check the URL and API key.', true);
+	      }
 	    };
 	
+	    phoneButton.addEventListener('click', function() {
+	      var submit = root.ownerDocument.querySelector('.component-submit button');
+	      if (submit) {
+	        clay.getItemByMessageKey('ConfigAction').set('reload_models');
+	        submit.click();
+	      }
+	    });
 	    loadButton.addEventListener('click', function() {
 	      item.reloadModels();
 	    });
@@ -3523,9 +3625,11 @@
 	      if (select.value) {
 	        item.setModel(select.value);
 	        customRow.style.display = 'none';
+	        setStatus('Selected ' + item.currentModel + '. Tap Save Settings to apply.');
 	      } else {
 	        customRow.style.display = 'block';
 	        item.setModel(customInput.value, true);
+	        setStatus('Enter a model ID, then tap Save Settings.');
 	      }
 	      item.trigger('change');
 	    });
@@ -3541,8 +3645,10 @@
 	        var endpointItem = clay.getItemByMessageKey('Endpoint');
 	        var apiKeyItem = clay.getItemByMessageKey('ApiKey');
 	        var invalidate = function() {
-	          item.invalidateModels('Endpoint or API key changed. Save & Refresh Models, then reopen settings to select an updated list.');
+	          item.invalidateModels('Endpoint or API key changed. Refresh models for this account.');
 	        };
+	        listField = clay.getItemByMessageKey('ModelListJson');
+	        if (listField) { listField.hide(); listField.set(''); }
 	
 	        if (endpointItem && endpointItem.on) {
 	          endpointItem.on('change', invalidate);
@@ -8401,6 +8507,13 @@
 	}
 	
 	function startCompletion(context, settings) {
+	  // Resolve a versioned provider base before building prompts, tools or retries.
+	  var base = /^(https?:\/\/[^\/?#\s]+(?:\/[^?#]*)?\/v\d+)\/*([?#].*)?$/i.exec(common.trim(settings.Endpoint));
+	  if (base) {
+	    settings = shallowCopySettings(settings);
+	    var protocol = isExplicitApiMode(settings) ? endpointProtocol(settings) : 'chat';
+	    settings.Endpoint = base[1] + CANONICAL_SUFFIX_BY_PROTOCOL[protocol] + (base[2] || '');
+	  }
 	  var requestId = context.requestId;
 	  if (settings.PerformanceDiagnostics) { watch.startMetrics(requestId); }
 	  var userText = context.userText;

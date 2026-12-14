@@ -37,6 +37,7 @@ extern uint32_t MESSAGE_KEY_McpDiscoveryTimeoutMs;
 extern uint32_t MESSAGE_KEY_McpServersJson;
 extern uint32_t MESSAGE_KEY_MemoriesJson;
 extern uint32_t MESSAGE_KEY_Model;
+extern uint32_t MESSAGE_KEY_ModelListJson;
 extern uint32_t MESSAGE_KEY_PastChatDelete;
 extern uint32_t MESSAGE_KEY_PastChatDeleted;
 extern uint32_t MESSAGE_KEY_PastChatLoad;

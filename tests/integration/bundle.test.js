@@ -308,6 +308,43 @@ test('canceling a saved chat transfer stops the chain after the outstanding ACK'
   assert.equal(harness.pebble.messages[0].PastChatsReset, 1);
 });
 
+test('generated Clay page refreshes a Go base URL in place and saves the selected model', function() {
+  var JSDOM = require('jsdom').JSDOM;
+  var settings = { Endpoint: 'https://opencode.ai/zen/go/v1', ApiKey: 'fixture', MaxToolCalls: 0 };
+  var harness = createBundleHarness({ llm_thing_settings: JSON.stringify(settings) });
+  var pebble = harness.pebble;
+  pebble.emit('showConfiguration');
+  var dom = new JSDOM(decodeURIComponent(pebble.openedUrls[0].split(',').slice(1).join(',')), {
+    runScripts: 'dangerously',
+    beforeParse: function(window) { window.XMLHttpRequest = FakeXMLHttpRequest; }
+  });
+  try {
+    var doc = dom.window.document;
+    var submits = 0;
+    doc.querySelector('.component-submit button').addEventListener('click', function() { submits++; });
+    doc.querySelector('[data-model-load]').click();
+    assert.equal(submits, 0);
+    assert.equal(FakeXMLHttpRequest.last().url, settings.Endpoint + '/models');
+    FakeXMLHttpRequest.last().respond(200, { data: [{ id: 'fixture-chat' }] });
+    var select = doc.querySelector('[data-model-select]');
+    select.value = 'fixture-chat';
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    settings.Model = doc.querySelector('.component-model-selector [data-manipulator-target]').value;
+    assert.equal(settings.Model, 'fixture-chat');
+    settings.ModelListJson = Array.from(doc.querySelectorAll('input')).find(function(input) {
+      return input.value === encodeURIComponent('["fixture-chat"]');
+    }).value;
+    pebble.emit('webviewclosed', { response: JSON.stringify(settings) });
+    assert.equal(FakeXMLHttpRequest.instances.length, 1);
+    assert.equal(JSON.parse(harness.localStorage.getItem('llm_thing_settings')).ModelListJson, undefined);
+    pebble.emit('showConfiguration');
+    assert.match(decodeURIComponent(pebble.openedUrls[1]), /1 cached model/);
+    pebble.emit('appmessage', { payload: { RequestId: 1, RequestText: 'Question' } });
+    assert.equal(FakeXMLHttpRequest.last().url, settings.Endpoint + '/chat/completions');
+    assert.equal(JSON.parse(FakeXMLHttpRequest.last().body).model, 'fixture-chat');
+  } finally { dom.window.close(); }
+});
+
 test('built PebbleKit bundle loads and registers runtime handlers', function() {
   var harness = createBundleHarness();
   var pebble = harness.pebble;

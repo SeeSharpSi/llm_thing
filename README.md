@@ -77,7 +77,10 @@ shape:
 
 - `Auto` infers the protocol from the configured endpoint suffix:
   `/responses` uses Responses, `/chat/completions` uses Chat Completions, and
-  `/messages` uses Messages. Any other path defaults to Responses and is never
+  `/messages` uses Messages. For versioned base URLs such as
+  `https://opencode.ai/zen/go/v1`, Auto appends `/chat/completions`.
+  An explicit mode appends its corresponding path to a versioned base.
+  Other custom paths default to Responses and are never
   rewritten to a guessed endpoint.
 - `Responses`, `Chat Completions`, and `Messages` pin one request format for
   compatible providers and disable auto rotation.
@@ -123,10 +126,12 @@ request encrypted reasoning content so tool-loop replay remains stateless.
 Compatible third-party endpoints do not receive these OpenAI-specific fields.
 
 Model choices load from the phone's saved cache when settings open, so showing
-settings does not wait for a provider request. Choose **Save & Refresh Models**
-to save current settings, close the settings page, and refresh the model list;
-reopen settings to select the updated list. Manual model entry remains
-available. Cached lists are bounded and scoped to the configured models
+settings does not wait for a provider request. Tap **Refresh Models** to load
+the list using the endpoint and key currently in the form. Choose a model
+or enter a custom ID, then tap **Save Settings** to save the selection and
+cache the list. If the provider blocks requests from the settings page,
+use **Save & load via phone** and reopen settings. Cached lists are bounded
+and scoped to the configured models
 endpoint and API credential identity; raw API keys are not stored in the model
 cache. Failed refreshes retain the last successful list and show failure status
 when settings reopen.
