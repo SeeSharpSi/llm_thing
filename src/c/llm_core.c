@@ -216,12 +216,14 @@ LlmResponseAppendResult llm_response_append(char *buffer, size_t capacity, bool 
 
   used = strlen(buffer);
   incoming = strlen(text);
-  while (used + incoming >= capacity &&
+  // Only discard a turn when another prompt follows it.
+  while (used + incoming >= capacity && used && strchr(buffer + 1, prompt_marker) &&
          llm_response_trim_oldest_turn(buffer, truncated, prompt_marker)) {
     rewrote_prefix = true;
     used = strlen(buffer);
   }
 
+  if (*truncated) { return LLM_RESPONSE_APPEND_UNCHANGED; }
   if (used + incoming < capacity) {
     if (incoming == 0) {
       return rewrote_prefix ? LLM_RESPONSE_APPEND_REWRITTEN : LLM_RESPONSE_APPEND_UNCHANGED;
@@ -230,11 +232,19 @@ LlmResponseAppendResult llm_response_append(char *buffer, size_t capacity, bool 
     return rewrote_prefix ? LLM_RESPONSE_APPEND_REWRITTEN : LLM_RESPONSE_APPEND_ONLY;
   }
 
-  if (*truncated || suffix_len + 1 >= capacity) {
+  if (suffix_len + 1 >= capacity) {
     return rewrote_prefix ? LLM_RESPONSE_APPEND_REWRITTEN : LLM_RESPONSE_APPEND_UNCHANGED;
   }
 
-  available = capacity - used - suffix_len - 1;
+  available = capacity - suffix_len - 1;
+  if (used > available) {
+    used = available;
+    while (used && ((uint8_t)buffer[used] & 0xc0) == 0x80) { used--; }
+    available = 0;
+  } else {
+    available -= used;
+    while (available && ((uint8_t)text[available] & 0xc0) == 0x80) { available--; }
+  }
   if (available > 0) {
     memcpy(buffer + used, text, available);
     used += available;

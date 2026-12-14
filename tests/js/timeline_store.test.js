@@ -73,6 +73,22 @@ test('unavailable storage does not throw', function() {
   }, { id: 'id', title: 'Title' }), false);
 });
 
+test('temporary write failures preserve all existing pin records', function() {
+  var store = loadStore().store;
+  function save(id) {
+    return store.saveTimelinePin(id, 'pin', {
+      time: new Date(Date.now() + 3600000).toISOString(),
+      layout: { type: 'genericPin', title: id }
+    }, { title: id });
+  }
+  ['one', 'two', 'three', 'four'].forEach(function(id) { assert.equal(save(id), true); });
+  var before = store.listTimelinePins();
+  global.localStorage.failWrites = 2;
+  assert.equal(save('five'), false);
+  assert.equal(store.removeTimelinePin('two'), false);
+  assert.deepEqual(store.listTimelinePins(), before);
+});
+
 test('save and get uses defensive copies', function() {
   var loaded = loadStore();
   var pin = { id: 'id1', time: new Date(Date.now() + 3600000).toISOString(), layout: { type: 'genericPin', title: 'Hello', tinyIcon: 'system://images/NOTIFICATION_REMINDER' } };

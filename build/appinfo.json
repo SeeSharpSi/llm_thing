@@ -4,9 +4,9 @@
     "sdkVersion": "3",
     "enableMultiJS": true,
     "capabilities": [
+        "location",
         "configurable",
-        "health",
-        "location"
+        "health"
     ],
     "usesPermissions": [
         "Internet",
@@ -106,7 +106,14 @@
         "ApprovalDecision": 10075,
         "ApprovalCancel": 10076,
         "SleepToolEnabled": 10077,
-        "McpDiscoveryTimeoutMs": 10078
+        "McpDiscoveryTimeoutMs": 10078,
+        "PastTransferId": 10079,
+        "PastTransferCancel": 10080,
+        "PastPacketIndex": 10081,
+        "PastChatRows": 10082,
+        "SettingsError": 10083,
+        "StreamResponses": 10084,
+        "PerformanceDiagnostics": 10085
     },
     "resources": {
         "media": [
@@ -206,6 +213,13 @@
         "ApprovalDecision": 10075,
         "ApprovalCancel": 10076,
         "SleepToolEnabled": 10077,
-        "McpDiscoveryTimeoutMs": 10078
+        "McpDiscoveryTimeoutMs": 10078,
+        "PastTransferId": 10079,
+        "PastTransferCancel": 10080,
+        "PastPacketIndex": 10081,
+        "PastChatRows": 10082,
+        "SettingsError": 10083,
+        "StreamResponses": 10084,
+        "PerformanceDiagnostics": 10085
     }
 }

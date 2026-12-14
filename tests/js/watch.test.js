@@ -20,6 +20,68 @@ test.afterEach(function() {
   load.clearModule(watchPath);
 });
 
+test('slow acknowledgements retain only newest progress and prioritize the answer', function() {
+  var watch = freshWatch({ manualSends: true });
+  watch.beginRequestLifecycle(5);
+  watch.progressStart(5, 'Starting', '');
+  for (var i = 0; i < 14; i++) { watch.progressSet(5, 'Progress ' + i, ''); }
+  global.Pebble.flushNextSend();
+  assert.equal(global.Pebble.messages[1].ProgressText, 'Progress 13');
+  watch.progressSet(5, 'Already obsolete', '');
+  watch.sendPreparedResponse(5, 'Answer');
+  global.Pebble.flushNextSend();
+  assert.equal(global.Pebble.messages[2].ResponseReset, 1);
+});
+
+test('UTF-8 budgets include long replies, status fields and errors', function() {
+  var watch = freshWatch();
+  var large = '中'.repeat(3000);
+  watch.beginRequestLifecycle(1);
+  watch.progressStart(1, large, large);
+  var status = global.Pebble.messages[0];
+  assert.ok(Buffer.byteLength(status.ProgressText) < 96);
+  assert.ok(Buffer.byteLength(status.ProgressDetail) < 192);
+  watch.sendResponse(1, { FontSize: 18 }, large);
+  var answer = global.Pebble.messages.map(function(m) { return m.ResponseChunk || ''; }).join('');
+  assert.ok(Buffer.byteLength(answer) < 7680);
+  assert.match(answer, /^中+\n\n\[Truncated\]$/);
+  watch.beginRequestLifecycle(2);
+  watch.sendError(2, large);
+  assert.ok(Buffer.byteLength(global.Pebble.messages.at(-1).ResponseError) <= 400);
+});
+
+test('saved list batches 20 rows in six packets and drops superseded transcripts', function() {
+  var watch = freshWatch({ manualSends: true });
+  watch.beginPastTransfer(1);
+  watch.sendPastChatTranscript({ messages: [{ role: 'user', content: 'old' }] }, {});
+  watch.beginPastTransfer(2);
+  watch.sendPastChats(Array.from({ length: 20 }, function(_, i) {
+    return { id: 'id-' + i, title: '中'.repeat(80) };
+  }));
+  while (global.Pebble.pendingSendCount()) { global.Pebble.flushNextSend(); }
+  var packets = global.Pebble.messages.slice(1);
+  assert.deepEqual(packets.map(function(m) { return m.PastPacketIndex; }), [0, 1, 2, 3, 4, 5]);
+  assert.ok(packets.every(function(m) { return m.PastTransferId === 2 && Buffer.byteLength(m.PastChatRows || '') < 800; }));
+  assert.equal(packets.at(-1).PastChatsDone, 20);
+});
+
+test('saved transcript retries retain index and exhausted sends signal failure', function() {
+  var timers = installFakeTimers();
+  try {
+    var watch = freshWatch({ manualSends: true });
+    watch.beginPastTransfer(42);
+    watch.sendPastChatTranscript({ messages: [{ role: 'user', content: 'question' }] }, {});
+    global.Pebble.flushNextSend();
+    for (var i = 0; i < 3; i++) {
+      assert.equal(global.Pebble.messages.at(-1).PastPacketIndex, 1);
+      global.Pebble.flushNextSend({ error: 'failed' });
+      timers.runAll();
+    }
+    assert.equal(global.Pebble.messages.at(-1).PastTransferId, 42);
+    assert.match(global.Pebble.messages.at(-1).PastChatsError, /failed/);
+  } finally { timers.restore(); }
+});
+
 function approvalSpec(args) {
   return { plugin: 'abcdefab-cdef-abcd-efab-cdefabcdefab', pluginName: 'Fixture', action: 'setMode', args: args || { mode: 'on' } };
 }

@@ -116,14 +116,16 @@ static int16_t prv_measure(const LlmTextLayoutCallbacks *callbacks,
 
 static int16_t prv_fit_chunk_length(const LlmTextLayoutCallbacks *callbacks,
                                     const char *text, size_t length,
-                                    uint8_t flags, int16_t width_limit) {
+                                    uint8_t flags, int16_t width_limit, int16_t *width) {
   size_t chunk_length = llm_safe_utf8_prefix_length(text, length, TEXT_RUN_BUFFER_SIZE - 1);
 
-  while (chunk_length > 1) {
-    if (prv_measure(callbacks, text, chunk_length, flags) <= width_limit) {
-      break;
-    }
-    chunk_length = llm_safe_utf8_prefix_length(text, chunk_length / 2, TEXT_RUN_BUFFER_SIZE - 1);
+  size_t first = 1;
+  while (first < length && ((uint8_t)text[first] & 0xc0) == 0x80) { first++; }
+  for (;;) {
+    *width = prv_measure(callbacks, text, chunk_length, flags);
+    if (*width <= width_limit || chunk_length <= first) { break; }
+    chunk_length = llm_safe_utf8_prefix_length(text, length, chunk_length / 2);
+    if (chunk_length < first) { chunk_length = first; }
   }
 
   return (int16_t)chunk_length;
@@ -136,8 +138,8 @@ static void prv_layout_word(LlmTextLayout *layout, const char *base, const char 
                             bool record_checkpoints, int32_t visible_top,
                             int32_t visible_bottom) {
   while (length > 0) {
-    size_t chunk_length = (size_t)prv_fit_chunk_length(callbacks, text, length, flags, layout->width);
-    int16_t width = prv_measure(callbacks, text, chunk_length, flags);
+    int16_t width;
+    size_t chunk_length = (size_t)prv_fit_chunk_length(callbacks, text, length, flags, layout->width, &width);
     int16_t draw_width;
 
     if (width <= 0) {

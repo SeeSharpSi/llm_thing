@@ -205,10 +205,15 @@ function openConfiguration(currentSettings) {
     try {
       configurationSettings.MemoriesJson = JSON.stringify(memoryStore.listMemories(memoryStore.MAX_MEMORIES));
     } catch (error) {
-      settings.logDebug('memory listing failed: ' + String(error && error.message || error));
+      settings.logDebug('memory listing failed');
     }
   }
-  clay.setSettings(configurationSettings);
+  try {
+    clay.setSettings(configurationSettings);
+  } catch (error) {
+    watch.sendMessage({ SettingsError: 'Could not open settings. Check phone storage.' });
+    return;
+  }
   setDiscoveredModels(modelDiscovery.getCached(currentSettings));
   setPluginSourceCatalogue();
   setPluginActionCatalogue();
@@ -243,11 +248,13 @@ Pebble.addEventListener('webviewclosed', function(e) {
     return;
   }
 
-  settings.logDebug('configuration saved');
   try {
     savedSettings = clay.getSettings(e.response, false);
   } catch (error) {
-    settings.logDebug('configuration response invalid: ' + String(error && error.message || error));
+    settings.logDebug('configuration response failed');
+    if (error && /quota|storage/i.test(String(error.name) + ' ' + String(error.message))) {
+      watch.sendMessage({ SettingsError: 'Settings not saved. Check phone storage.' });
+    }
     return;
   }
   settingsAction = savedSettings.ConfigAction;
@@ -270,21 +277,27 @@ Pebble.addEventListener('webviewclosed', function(e) {
         }
       }
     } catch (error) {
-      settings.logDebug('memory replacement failed: ' + String(error && error.message || error));
+      settings.logDebug('memory replacement failed');
     }
     delete savedSettings.MemoriesJson;
   }
   normalizedSettings = settings.extend(settings.DEFAULT_SETTINGS, savedSettings);
   if (settingsAction === 'delete_saved_chats') {
     settings.logDebug('delete all saved chats from settings');
-    model.deleteAllSavedChats();
+    if (model.deleteAllSavedChats() === false) {
+      watch.sendMessage({ SettingsError: 'Could not delete saved chats.' });
+    }
   } else if (settingsAction === 'reload_models') {
     settings.logDebug('refreshing model list after configuration save');
   } else if (settingsAction) {
     settings.logDebug('ignored unknown configuration action');
     settingsAction = '';
   }
-  settings.saveSettings(normalizedSettings);
+  if (settings.saveSettings(normalizedSettings) === false) {
+    watch.sendMessage({ SettingsError: 'Settings not saved. Check phone storage.' });
+    return;
+  }
+  settings.logDebug('configuration saved');
   watch.syncWatchSettings(normalizedSettings);
   tools.warmMcpTools(normalizedSettings);
   if (settingsAction === 'reload_models') {
@@ -325,6 +338,13 @@ Pebble.addEventListener('appmessage', function(e) {
     model.resetChatHistory();
   }
 
+  if (dict.PastTransferCancel) {
+    watch.cancelPastTransfer(dict.PastTransferCancel);
+    return;
+  }
+  if (dict.PastTransferId && (dict.PastChatsRequest || dict.PastChatLoad || dict.PastChatDelete)) {
+    watch.beginPastTransfer(dict.PastTransferId);
+  }
   if (dict.PastChatsRequest) {
     var listSettings = settings.loadSettings();
     settings.logDebug('appmessage past chats request preserve=' + (listSettings.PreserveChats ? '1' : '0'));
@@ -340,7 +360,6 @@ Pebble.addEventListener('appmessage', function(e) {
     var loadSettings = settings.loadSettings();
     var chat = null;
 
-    settings.logDebug('appmessage past chat load id=' + dict.PastChatLoad);
     if (!loadSettings.PreserveChats) {
       watch.sendPastChatsError('Enable Preserve Chats in settings.');
       return;
@@ -356,8 +375,10 @@ Pebble.addEventListener('appmessage', function(e) {
   }
 
   if (dict.PastChatDelete) {
-    settings.logDebug('appmessage past chat delete id=' + dict.PastChatDelete);
-    model.deleteSavedChat(dict.PastChatDelete);
+    if (model.deleteSavedChat(dict.PastChatDelete) === false) {
+      watch.sendPastChatsError('Could not delete saved chat.');
+      return;
+    }
     watch.sendPastChatDeleted(dict.PastChatDelete);
     watch.sendPastChats(model.listSavedChats());
     return;

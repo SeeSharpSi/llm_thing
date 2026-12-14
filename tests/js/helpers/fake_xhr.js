@@ -8,6 +8,7 @@ function FakeXMLHttpRequest() {
   this.timeout = 0;
   this.status = 0;
   this.responseText = '';
+  this.onprogress = null;
   this.responseHeaders = {};
   this.body = null;
   this.aborted = false;

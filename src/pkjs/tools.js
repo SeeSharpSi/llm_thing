@@ -498,6 +498,8 @@ function parseMcpServers(settings) {
         url: common.trim(server.url),
         description: common.trim(server.description),
         allowedTools: common.splitCsv(server.allowedTools),
+        readOnlyTools: common.splitCsv(server.readOnlyTools),
+        diagnostics: settings.PerformanceDiagnostics,
         maxToolCalls: maxToolCalls,
         authorization: common.trim(server.authorization),
         headers: normalizeMcpHeaders(server.headers),
@@ -1688,6 +1690,9 @@ function discoverMcpServer(server, requestContext, callback, foregroundBatch) {
   if (!isCurrentMcpWaiter(waiter)) {
     settleMcpWaiter(waiter, 'MCP discovery canceled', null, false);
     return;
+  }
+  if (server.diagnostics) {
+    common.logDebug('performance discoveryCache=' + (cached ? 'hit' : pending ? 'shared' : 'miss'));
   }
   if (cached) {
     server.sessionId = cached.sessionId || '';
@@ -2932,7 +2937,7 @@ function finishTimelineSave(kind, pin, args, callback, isLocal) {
 
   if (!editable) {
     warnings.push('Pin saved but storage failed; not editable');
-    common.logDebug('timeline store save failed id=' + pin.id);
+    common.logDebug('timeline store save failed');
   }
   if (warnings.length) {
     warning = common.truncate(warnings.join(' '), TIMELINE_RESULT_WARNING_MAX_CHARS);
@@ -3020,7 +3025,7 @@ function callTimelineDeleteBuiltin(args, requestId, callback) {
     } catch (e) {}
     if (stored && !removed) {
       warning = 'Pin deleted but stored edit record could not be removed';
-      common.logDebug('timeline store remove failed id=' + id);
+      common.logDebug('timeline store remove failed');
     }
     callback(null, buildTimelineDeleteResult(id, warning, isLocal));
   });
@@ -3950,7 +3955,7 @@ function callMcpTool(toolInfo, args, requestId, callback) {
   }
 
   function doCall() {
-    common.logDebug('mcp tool call server=' + toolInfo.server.label + ' tool=' + toolInfo.toolName + ' args=' + common.safeJson(args).substring(0, 240));
+    common.logDebug('mcp tool call server=' + toolInfo.server.label + ' tool=' + toolInfo.toolName);
     mcpJsonRpc(toolInfo.server, 'tools/call', {
       name: toolInfo.toolName,
       arguments: args || {}
@@ -3996,17 +4001,13 @@ function callMcpTool(toolInfo, args, requestId, callback) {
 }
 
 function callBuiltinTool(toolInfo, args, requestId, callback) {
-  if (toolInfo.logArguments !== false) {
-    common.logDebug('builtin tool call name=' + toolInfo.name + ' args=' + common.safeJson(args).substring(0, 240));
-  } else {
-    common.logDebug('builtin tool call name=' + toolInfo.name + ' args=suppressed');
-  }
+  common.logDebug('builtin tool call name=' + toolInfo.name);
   toolInfo.call(args, requestId, function(error, resultText) {
     if (!watch.isCurrentRequest(requestId)) {
       return;
     }
     if (error) {
-      common.logDebug('builtin tool error name=' + toolInfo.name + ' error=' + error);
+      common.logDebug('builtin tool error name=' + toolInfo.name);
       callback(error);
       return;
     }
@@ -4424,6 +4425,10 @@ function validateToolArgs(args, schema) {
 }
 
 function isIndependentReadTool(toolInfo) {
+  if (toolInfo && toolInfo.kind === 'mcp') {
+    var names = toolInfo.server && toolInfo.server.readOnlyTools;
+    return Array.isArray(names) && names.indexOf(toolInfo.toolName) !== -1;
+  }
   return !!toolInfo && toolInfo.kind === 'builtin' &&
     toolInfo.builtinName === 'web_fetch' &&
     toolInfo.executionClass === TOOL_EXECUTION_INDEPENDENT_READ;

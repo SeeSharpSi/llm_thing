@@ -20,6 +20,8 @@ var ACTION_APPROVAL_WIRE_FIXED_OVERHEAD_BYTES = 128;
 
 var s_health_info_request_id = 1;
 var s_send_queue = [];
+var s_stream = null;
+var s_metrics = null;
 var s_in_flight_send = null;
 var s_last_watch_settings = null;
 var s_pending_watch_settings = null;
@@ -91,6 +93,7 @@ function isApprovalRequestActive(item) {
 }
 
 function canSendItem(item) {
+  if (item && item.dict.PastTransferId && item.dict.PastTransferId !== pastTransfer) { return false; }
   if (isApprovalCancel(item)) { return true; }
   if (item && item.approvalRequest && !isApprovalRequestActive(item)) { return false; }
   return !!item && isCurrentMessage(item.dict);
@@ -155,10 +158,14 @@ function nextUtf8Chunk(text, start, maxBytes) {
   };
 }
 
+function boundedText(text, bytes) {
+  return nextUtf8Chunk(String(text || '').replace(/\x00/g, ''), 0, bytes).text.replace(/[\ud800-\udbff]$/, '');
+}
+
 function sendUtf8ChunkSequence(spec) {
   var value = String(spec.text || '');
-  var offset = 0;
-  var chunkIndex = 0;
+  var offset = spec.offset || 0;
+  var chunkIndex = spec.chunkIndex || 0;
 
   function stepFailed(error) {
     if (spec.onFailure) {
@@ -197,7 +204,7 @@ function sendUtf8ChunkSequence(spec) {
     }, stepFailed);
   }
 
-  sendMessage(spec.resetDict(), sendNext, stepFailed);
+  if (chunkIndex) { sendNext(); } else { sendMessage(spec.resetDict(), sendNext, stepFailed); }
 }
 
 function abortXhrsForKey(key) {
@@ -305,6 +312,9 @@ function dropStaleQueuedMessages(requestId) {
 function beginRequestLifecycle(requestId) {
   var key;
 
+  s_stream = null;
+  s_metrics = null;
+  if (pastTransfer) { beginPastTransfer(null); }
   clearActionApprovalsForRequest(requestId, true);
   s_latest_request_id = requestId;
   for (key in s_active_xhrs) {
@@ -321,7 +331,17 @@ function beginRequestLifecycle(requestId) {
   processSendQueue();
 }
 
+function startMetrics(id) {
+  s_metrics = { id: id, start: Date.now(), messages: 0, depth: 0 };
+}
+
 function finishRequestLifecycle(requestId) {
+  if (s_metrics && s_metrics.id === requestId) {
+    common.logDebug('performance totalMs=' + (Date.now() - s_metrics.start) +
+      ' firstChunkAckMs=' + (s_metrics.first || 0) + ' messages=' + s_metrics.messages +
+      ' queuePeak=' + s_metrics.depth + ' transferMs=' + (s_metrics.transfer ? Date.now() - s_metrics.transfer : 0));
+    s_metrics = null;
+  }
   clearActionApprovalsForRequest(requestId, false);
   abortPluginActionHandlesForRequest(requestId);
   delete s_active_xhrs[requestKey(requestId)];
@@ -336,6 +356,8 @@ function cancelRequestLifecycle(requestId) {
 
   key = requestKey(requestId);
   clearActionApprovalsForRequest(requestId, false);
+  s_stream = null;
+  s_metrics = null;
   s_latest_request_id = null;
   abortXhrsForKey(key);
   cancelHealthInfoForRequest(requestId);
@@ -390,12 +412,20 @@ function handleSendFailure(item, error) {
     processSendQueue();
     return;
   }
+  if (item.snapshot && (!s_progress.active || s_send_queue.some(function(next) {
+    if (!next.snapshot || next.dict.RequestId !== item.dict.RequestId) { return false; }
+    if (item.dict.ProgressReset) { next.dict.ProgressReset = 1; }
+    return true;
+  }))) {
+    processSendQueue();
+    return;
+  }
   if (item.attempts < MAX_SEND_ATTEMPTS && canSendItem(item)) {
     item.attempts += 1;
     if (item.approvalRequest || item.approvalCancel) {
       common.logDebug('action approval AppMessage retry=' + item.attempts + ' stage=transport');
     } else {
-      common.logDebug('sendAppMessage retry=' + item.attempts + ' error=' + JSON.stringify(error));
+      common.logDebug('sendAppMessage retry=' + item.attempts);
     }
     s_send_queue.unshift(item);
     item.retryTimer = setTimeout(function() {
@@ -407,7 +437,7 @@ function handleSendFailure(item, error) {
   if (item.approvalRequest || item.approvalCancel) {
     common.logDebug('action approval AppMessage failed attempts=' + item.attempts + ' stage=transport');
   } else {
-    common.logDebug('sendAppMessage failed attempts=' + item.attempts + ': ' + JSON.stringify(error));
+    common.logDebug('sendAppMessage failed attempts=' + item.attempts);
   }
   failSendItem(item, error || { error: 'AppMessage failed' });
   processSendQueue();
@@ -433,6 +463,11 @@ function processSendQueue() {
     item = s_send_queue.shift();
   }
 
+  if (s_metrics && s_metrics.id === item.dict.RequestId) {
+    s_metrics.messages++;
+    s_metrics.depth = Math.max(s_metrics.depth, s_send_queue.length + 1);
+    if (item.dict.ResponseReset && !s_metrics.transfer) { s_metrics.transfer = Date.now(); }
+  }
   s_in_flight_send = item;
   try { Pebble.sendAppMessage(item.dict, function() {
     if (s_in_flight_send !== item) {
@@ -443,6 +478,9 @@ function processSendQueue() {
       if (!canSendItem(item)) {
         failSendItem(item, { error: 'Request canceled' });
       } else {
+        if (s_metrics && item.dict.RequestId === s_metrics.id && item.dict.ResponseChunk && !s_metrics.first) {
+          s_metrics.first = Date.now() - s_metrics.start;
+        }
         succeedSendItem(item);
       }
     }
@@ -457,6 +495,14 @@ function processSendQueue() {
   }
 }
 
+function discardQueued(predicate) {
+  s_send_queue = s_send_queue.filter(function(item) {
+    if (!predicate(item.dict, item)) { return true; }
+    if (item.retryTimer != null) { clearTimeout(item.retryTimer); }
+    return false;
+  });
+}
+
 function sendMessage(dict, onSuccess, onFailure, sendOptions) {
   sendOptions = sendOptions || {};
   if (!isCurrentMessage(dict) && sendOptions.approvalCancel !== true) {
@@ -467,8 +513,20 @@ function sendMessage(dict, onSuccess, onFailure, sendOptions) {
     return false;
   }
 
-  s_send_queue.push({
+  if (sendOptions.snapshot) {
+    discardQueued(function(old, item) {
+      if (!item.snapshot || old.RequestId !== dict.RequestId) { return false; }
+      if (old.ProgressReset) { dict.ProgressReset = 1; }
+      return true;
+    });
+  }
+  var urgent = sendOptions.approvalRequest || sendOptions.approvalCancel || dict.ResponseReset ||
+    dict.ResponseChunk !== undefined || dict.ResponseDone || dict.ResponseError;
+  var position = s_send_queue.length;
+  while (urgent && position && s_send_queue[position - 1].snapshot) { position -= 1; }
+  s_send_queue.splice(position, 0, {
     dict: dict,
+    snapshot: sendOptions.snapshot === true,
     onSuccess: onSuccess,
     onFailure: onFailure,
     attempts: 1,
@@ -819,6 +877,44 @@ function sendReset(requestId, onSuccess, onFailure) {
   sendMessage({ ResponseReset: 1, RequestId: requestId }, onSuccess, onFailure);
 }
 
+// Keep one preview chunk outstanding. The final formatted answer is authoritative:
+// continue from its acknowledged prefix or restart if formatting changed.
+function previewResponse(requestId, settings, text) {
+  if (!isCurrentRequest(requestId)) { return; }
+  if (!s_stream) {
+    progressStop(requestId);
+    s_stream = { id: requestId, sent: '', index: 0, busy: true };
+    sendReset(requestId, ready, failed);
+  } else if (!s_stream.busy && !s_stream.failed) {
+    ready();
+  }
+
+  function failed() {
+    if (!s_stream || s_stream.id !== requestId) { return; }
+    s_stream.failed = true;
+    s_stream.busy = false;
+    if (s_stream.finish) { s_stream.finish(); }
+  }
+
+  function ready() {
+    var stream = s_stream;
+    if (!stream || stream.id !== requestId || !isCurrentRequest(requestId)) { return; }
+    stream.busy = false;
+    if (stream.finish) { stream.finish(); return; }
+    var value = formatResponseForWatch(text, maxResponseCharsForFontSize(settings)).text;
+    if (value.indexOf(stream.sent) !== 0) { return; }
+    var chunk = nextUtf8Chunk(value, stream.sent.length, CHUNK_SIZE).text;
+    if (!chunk) { return; }
+    stream.busy = true;
+    sendMessage({ RequestId: requestId, ResponseChunkIndex: stream.index, ResponseChunk: chunk }, function() {
+      stream.sent += chunk;
+      stream.index++;
+      stream.busy = false;
+      if (stream.finish) { stream.finish(); }
+    }, failed);
+  }
+}
+
 function sendWatchText(requestId, text, includeDone, onDone, onTransferFailure) {
   var completed = false;
   var value = String(text || '');
@@ -855,7 +951,16 @@ function sendWatchText(requestId, text, includeDone, onDone, onTransferFailure) 
     });
   }
 
+  var stream = s_stream && s_stream.id === requestId ? s_stream : null;
+  if (stream && stream.busy) {
+    stream.finish = function() { sendWatchText(requestId, text, includeDone, onDone, onTransferFailure); };
+    return;
+  }
+  if (stream) { s_stream = null; }
+  if (stream && (stream.failed || value.indexOf(stream.sent) !== 0)) { stream = null; }
   sendUtf8ChunkSequence({
+    offset: stream ? stream.sent.length : 0,
+    chunkIndex: stream ? stream.index : 0,
     text: value,
     resetDict: function() {
       return { ResponseReset: 1, RequestId: requestId };
@@ -878,39 +983,69 @@ function sendWatchText(requestId, text, includeDone, onDone, onTransferFailure) 
   });
 }
 
+var pastTransfer = null;
+
+function beginPastTransfer(id) {
+  pastTransfer = id || null;
+  discardQueued(function(dict) { return !!dict.PastTransferId; });
+  processSendQueue();
+}
+
+function cancelPastTransfer(id) {
+  if (id === pastTransfer) { beginPastTransfer(null); }
+}
+
+function pastPacket(id, index, dict) {
+  if (id) {
+    dict.PastTransferId = id;
+    dict.PastPacketIndex = index;
+  }
+  return dict;
+}
+
 function sendPastChats(chats, onDone) {
+  var id = pastTransfer;
+  var index = 0;
   var i = 0;
-
   chats = chats || [];
-  sendMessage({ PastChatsReset: 1 }, function sendNext() {
+  function failed() {
+    if (id === pastTransfer) { sendPastChatsError('List transfer failed. Reopen past chats.'); }
+  }
+  function next() {
+    var rows = [];
     var chat;
-
+    if (id !== pastTransfer) { return; }
     if (i >= chats.length) {
-      sendMessage({ PastChatsDone: chats.length }, onDone);
+      sendMessage(pastPacket(id, index, { PastChatsDone: chats.length }), onDone, failed);
       return;
     }
-
-    chat = chats[i] || {};
-    sendMessage({
-      PastChatsItemId: common.truncate(chat.id || '', 48),
-      PastChatsItemTitle: common.truncate(chat.title || 'Untitled chat', 80)
-    }, function() {
-      i += 1;
-      sendNext();
-    });
-  });
+    if (!id) {
+      chat = chats[i++];
+      sendMessage({ PastChatsItemId: boundedText(chat.id, 48),
+        PastChatsItemTitle: boundedText(chat.title || 'Untitled chat', 80) }, next, failed);
+      return;
+    }
+    // Six rows of at most 130 bytes leave room for dictionary overhead.
+    while (i < chats.length && rows.length < 6) {
+      chat = chats[i++];
+      if (!chat.id || /[\x00\t\r\n]/.test(chat.id) || boundedText(chat.id, 48) !== chat.id) { failed(); return; }
+      rows.push(chat.id + '\t' + boundedText(sanitizeProgressLine(chat.title) || 'Untitled chat', 80));
+    }
+    sendMessage(pastPacket(id, index++, { PastChatRows: rows.join('\n') }), next, failed);
+  }
+  sendMessage(pastPacket(id, index++, { PastChatsReset: 1 }), next, failed);
 }
 
 function sendPastChatsError(message) {
-  sendMessage({ PastChatsError: common.truncate(message || 'Saved chats unavailable', CHUNK_SIZE) });
+  sendMessage(pastPacket(pastTransfer, 0, { PastChatsError: boundedText(message || 'Saved chats unavailable', 95) }));
 }
 
 function sendPastChatDeleted(chatId) {
-  sendMessage({ PastChatDeleted: common.truncate(chatId || '', 48) });
+  sendMessage(pastPacket(pastTransfer, 0, { PastChatDeleted: boundedText(chatId, 48) }));
 }
 
 function stripWatchMarkers(text) {
-  return String(text || '').replace(/[\u0001-\u0006]/g, '');
+  return String(text || '').replace(/[\u0000-\u0006]/g, '');
 }
 
 function maxResponseCharsForFontSize(settings) {
@@ -982,6 +1117,7 @@ function readOutputStyles(text) {
 function createBoundedOutput(limit) {
   var text = '';
   var truncated = false;
+  var bytes = 0;
   var styles = { bold: false, prompt: false, small: false };
 
   limit = Math.min(limit, MAX_RESPONSE_CHARS);
@@ -990,7 +1126,10 @@ function createBoundedOutput(limit) {
     if (truncated) {
       return false;
     }
-    if (text.length + value.length > limit) {
+    // Leave space for the watch prompt, style closers and truncation notice.
+    // append receives exactly one Unicode scalar or a single style marker.
+    bytes += value.length === 2 ? 4 : utf8BytesForCodePoint(value.charCodeAt(0));
+    if (bytes > 7500 || text.length + value.length > limit) {
       truncated = true;
       return false;
     }
@@ -1175,16 +1314,21 @@ function formatSavedChatTranscript(chat, settings) {
 }
 
 function sendPastChatTranscript(chat, settings, onDone) {
+  var id = pastTransfer;
+  var index = 0;
   sendUtf8ChunkSequence({
     text: formatSavedChatTranscript(chat, settings).text,
     resetDict: function() {
-      return { PastChatTextReset: 1 };
+      return pastPacket(id, index++, { PastChatTextReset: 1 });
     },
     chunkDict: function(chunkText) {
-      return { PastChatTextChunk: chunkText };
+      return pastPacket(id, index++, { PastChatTextChunk: chunkText });
     },
     doneDict: function() {
-      return { PastChatTextDone: 1 };
+      return pastPacket(id, index++, { PastChatTextDone: 1 });
+    },
+    onFailure: function() {
+      if (id === pastTransfer) { sendPastChatsError('Transcript transfer failed. Reopen past chats.'); }
     },
     onSuccess: onDone
   });
@@ -1224,7 +1368,7 @@ function formatProgressHistory(items) {
     suffix = groups[i].count > 1 ? ' ' + groups[i].count + 'x' : '';
     line = common.truncate(groups[i].label, 48 - suffix.length) + suffix;
     candidate = line + (text ? '\n' + text : '');
-    if (candidate.length > 240) {
+    if (candidate.length > 240 || nextUtf8Chunk(candidate, 0, 255).end < candidate.length) {
       break;
     }
     text = candidate;
@@ -1236,18 +1380,19 @@ function formatProgressHistory(items) {
 function sendProgressState(requestId, current, detail, reset, onDone) {
   var dict = {
     RequestId: requestId,
-    ProgressText: common.truncate(sanitizeProgressLine(current) || 'thinking', 80),
-    ProgressDetail: common.truncate(detail || '', 160),
-    ProgressHistory: formatProgressHistory(s_progress.toolHistory),
-    ProgressInputContextSize: common.truncate(s_progress.inputContextSize || '', 24),
-    ProgressOutputContextSize: common.truncate(s_progress.outputContextSize || '', 24)
+    ProgressText: boundedText(sanitizeProgressLine(current) || 'thinking', 80),
+    ProgressDetail: boundedText(detail || '', 160),
+    ProgressHistory: boundedText(formatProgressHistory(s_progress.toolHistory), 255),
+    ProgressInputContextSize: boundedText(s_progress.inputContextSize || '', 24),
+    ProgressOutputContextSize: boundedText(s_progress.outputContextSize || '', 24)
   };
 
+  if (s_metrics && s_metrics.id === requestId) { dict.PerformanceDiagnostics = 1; }
   if (reset) {
     dict.ProgressReset = 1;
   }
 
-  sendMessage(dict, onDone);
+  sendMessage(dict, onDone, null, { snapshot: true });
 }
 
 function progressStart(requestId, current, detail) {
@@ -1435,6 +1580,7 @@ function progressStop(requestId) {
     return;
   }
 
+  discardQueued(function(dict, item) { return item.snapshot && dict.RequestId === requestId; });
   s_progress.active = false;
   s_progress.current = '';
   s_progress.detail = '';
@@ -1463,10 +1609,11 @@ function sendError(requestId, message, onDone, retryAvailable) {
   }
 
   progressStop(requestId);
-  common.logDebug('watch error request=' + requestId + ' message=' + String(message).substring(0, 160));
+  if (s_stream && s_stream.id === requestId) { s_stream = null; }
+  common.logDebug('watch error request=' + requestId);
   sendReset(requestId, function() {
     sendMessage({
-      ResponseError: String(message).substring(0, CHUNK_SIZE),
+      ResponseError: boundedText(message, CHUNK_SIZE),
       RetryAvailable: retryAvailable ? 1 : 0,
       RequestId: requestId
     }, function() {
@@ -1529,7 +1676,6 @@ function requestHealthInfo(query, requestId, callback) {
     HealthSessionOffset: query.sessionOffset || 0
   };
 
-  common.logDebug('health info request token=' + healthRequestId + ' start=' + query.startUnix + ' end=' + query.endUnix + ' mask=' + query.queryMask + ' scope=' + (query.averageScope || 0) + ' offset=' + (query.sessionOffset || 0));
   sendMessage(dict, null, function(e) {
     var pending = clearPendingHealthInfo(key);
     if (pending && isCurrentRequest(pending.requestId)) {
@@ -1586,8 +1732,12 @@ module.exports = {
   progressDone: progressDone,
   progressStop: progressStop,
   sendError: sendError,
+  startMetrics: startMetrics,
+  previewResponse: previewResponse,
   sendResponse: sendResponse,
   sendPreparedResponse: sendPreparedResponse,
+  beginPastTransfer: beginPastTransfer,
+  cancelPastTransfer: cancelPastTransfer,
   sendPastChats: sendPastChats,
   sendPastChatsError: sendPastChatsError,
   sendPastChatDeleted: sendPastChatDeleted,

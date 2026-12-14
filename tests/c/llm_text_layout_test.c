@@ -476,7 +476,24 @@ static void test_viewport_draw_uses_same_checkpoints(void) {
   EXPECT_EQ_INT(incremental.latest_prompt_y, saved_prompt_y);
 }
 
+static void test_multibyte_word_wrap(void) {
+  LlmTextLayout layout = {0};
+  LayoutHarness harness = { .font_key = 18 };
+  LlmTextLayoutCallbacks callbacks = prv_callbacks(&harness, true);
+  char word[301] = "";
+  for (int i = 0; i < 100; i++) { strcat(word, "\xe4\xb8\xad"); }
+  llm_text_layout_update(&layout, word, strlen(word), true, 21, 18, 22, &callbacks);
+  llm_text_layout_draw(&layout, word, strlen(word), 0, 32000, &callbacks);
+  size_t total = 0;
+  for (unsigned i = 0; i < harness.draw_calls && i < TEST_DRAW_CAPACITY; i++) {
+    EXPECT_EQ_INT(harness.draws[i].length % 3, 0);
+    total += harness.draws[i].length;
+  }
+  EXPECT_EQ_INT(total, strlen(word));
+}
+
 int main(void) {
+  test_multibyte_word_wrap();
   test_incremental_chunks_match_full_layout();
   test_empty_and_trailing_newline_layout();
   test_prompt_marker_at_checkpoint_boundary();

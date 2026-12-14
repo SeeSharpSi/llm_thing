@@ -123,6 +123,7 @@ function loadStore() {
     parsed = raw ? JSON.parse(raw) : null;
   } catch (e) {
     common.logDebug('timeline store parse failed');
+    store.unreadable = true;
     return store;
   }
 
@@ -153,28 +154,19 @@ function loadStore() {
 }
 
 function saveStore(store) {
+  if (store.unreadable) { return false; }
   sortNewestFirst(store.pins);
   while (store.pins.length > MAX_TIMELINE_PINS) {
     store.pins.pop();
   }
 
-  while (store.pins.length >= 0) {
-    try {
-      localStorage.setItem(STORE_KEY, JSON.stringify({
-        version: 1,
-        pins: store.pins
-      }));
-      return true;
-    } catch (e) {
-      if (!store.pins.length) {
-        common.logDebug('timeline store write failed empty');
-        return false;
-      }
-      store.pins.pop();
-    }
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify({ version: 1, pins: store.pins }));
+    return true;
+  } catch (e) {
+    common.logDebug('timeline store write failed');
+    return false;
   }
-
-  return false;
 }
 
 function findIndex(store, id) {
@@ -218,7 +210,7 @@ function saveTimelinePin(id, kind, pin, args) {
   try {
     store = loadStore();
   } catch (e) {
-    store = { version: 1, pins: [] };
+    return false;
   }
 
   index = findIndex(store, id);

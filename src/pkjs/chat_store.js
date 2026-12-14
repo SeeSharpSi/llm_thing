@@ -141,6 +141,8 @@ function serializeStore(store) {
   });
 }
 
+var summaryCache;
+
 function loadStore() {
   var parsed;
   var raw;
@@ -150,10 +152,11 @@ function loadStore() {
   var chat;
 
   try {
-    raw = localStorage.getItem(STORE_KEY) || '';
+    raw = localStorage.getItem(STORE_KEY);
     parsed = raw ? JSON.parse(raw) : null;
   } catch (e) {
     common.logDebug('saved chats parse failed');
+    store.unreadable = true;
     return store;
   }
 
@@ -176,6 +179,7 @@ function loadStore() {
 function saveStore(store) {
   var serialized;
 
+  if (store.unreadable) { return false; }
   sortNewestFirst(store.chats);
   while (store.chats.length > MAX_SAVED_CHATS) {
     store.chats.pop();
@@ -187,21 +191,14 @@ function saveStore(store) {
     serialized = serializeStore(store);
   }
 
-  while (store.chats.length >= 0) {
-    try {
-      localStorage.setItem(STORE_KEY, serialized);
-      return true;
-    } catch (e) {
-      if (!store.chats.length) {
-        common.logDebug('saved chats write failed empty');
-        return false;
-      }
-      store.chats.pop();
-      serialized = serializeStore(store);
-    }
+  try {
+    localStorage.setItem(STORE_KEY, serialized);
+    summaryCache = null;
+    return true;
+  } catch (e) {
+    common.logDebug('chat store write failed');
+    return false;
   }
-
-  return false;
 }
 
 function findChatIndex(store, chatId) {
@@ -218,11 +215,14 @@ function findChatIndex(store, chatId) {
 }
 
 function listChats() {
-  var store = loadStore();
+  var store;
   var result = [];
   var i;
   var chat;
 
+  if (summaryCache) { return JSON.parse(summaryCache); }
+  store = loadStore();
+  if (store.unreadable) { return []; }
   for (i = 0; i < store.chats.length; i += 1) {
     chat = store.chats[i];
     result.push({
@@ -232,6 +232,7 @@ function listChats() {
     });
   }
 
+  summaryCache = JSON.stringify(result);
   return result;
 }
 
@@ -302,8 +303,7 @@ function deleteChat(chatId) {
   }
 
   store.chats.splice(index, 1);
-  saveStore(store);
-  return true;
+  return saveStore(store);
 }
 
 function deleteAllChats() {
@@ -312,8 +312,10 @@ function deleteAllChats() {
   } catch (e) {
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify({ version: 1, chats: [] }));
-    } catch (e2) {}
+    } catch (e2) { return false; }
   }
+  summaryCache = null;
+  return true;
 }
 
 module.exports = {

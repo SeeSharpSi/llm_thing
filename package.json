@@ -127,7 +127,14 @@
       "ApprovalDecision",
       "ApprovalCancel",
       "SleepToolEnabled",
-      "McpDiscoveryTimeoutMs"
+      "McpDiscoveryTimeoutMs",
+      "PastTransferId",
+      "PastTransferCancel",
+      "PastPacketIndex",
+      "PastChatRows",
+      "SettingsError",
+      "StreamResponses",
+      "PerformanceDiagnostics"
     ],
     "resources": {
       "media": [

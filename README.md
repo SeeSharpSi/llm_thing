@@ -97,12 +97,23 @@ shape:
   remains controlled separately.
 - Web Fetch exposes phone-side `web_fetch` for bounded HTTP(S) page reading.
   It returns normalized Markdown by character offset and limit.
+  The phone checks literal destinations and rejects unsafe final URLs when
+  XHR reports them. XHR may follow redirects before the app can inspect them
+  and does not expose resolved IP addresses. This is not network isolation.
 - Sleep exposes phone-side `sleep` for bounded waits of up to 60 seconds per
   call, useful when a task needs time to finish before the next tool call.
 
-Requests are single-shot; streaming is not used. Model network errors,
+**Stream Responses** is experimental and off by default. It can send plain
+text to the watch during generation on tool-free Responses requests with
+Show Thinking disabled. Other requests use buffered HTTP. The phone checks
+for incremental XHR support, skips reasoning events and waits for the final
+response when markup appears. It resumes delivery from the acknowledged
+prefix when possible. A rejected stream option or incomplete stream can
+cause one additional buffered model request.
+
+Model network errors,
 timeouts, HTTP 408, HTTP 429, and HTTP 5xx responses are retried once as
-described above. `Retry-After` is honored up to five seconds. Ordinary HTTP 4xx
+described above. `Retry-After` accepts seconds or an HTTP date, capped at five seconds. Ordinary HTTP 4xx
 responses are not retried. Unsupported native function tools are remembered for
 five minutes by endpoint, API mode, and model so later requests skip the failed
 native attempt.
@@ -127,7 +138,9 @@ truncated with a marker.
 
 New saved chats preserve the same 3,000-character-per-message content as live
 history. Up to 20 whole chats fit within a 256 KiB serialized UTF-8 storage
-budget. Content truncated in earlier saves cannot be recovered.
+budget. A failed write leaves the previous archive intact. The phone caches
+list summaries until the archive changes. Content truncated in earlier saves
+cannot be recovered.
 
 Memory search and the Timeline pin list return `{items, hasMore, nextCursor}`
 pages. Memory search defaults to four items, and Timeline listing defaults to
@@ -147,10 +160,12 @@ are independently opt-in. Sources are selected by plugin UUID, category, and
 item. Actions are selected by plugin UUID and action name. Use each MCP server's
 allowed-tool list and per-request call limit to constrain automatic execution.
 
-Within one model tool batch, independent built-in `web_fetch` reads run with a
-maximum concurrency of two. Results retain model call order. Every other tool,
-including MCP, memory, sleep, geolocation, Timeline, Health, and plugin sources,
-stays serial; each serial call forms a barrier before later reads start.
+Within a model tool batch, up to two independent reads can run together.
+This includes `web_fetch` and MCP tools explicitly listed in **Independent
+Read-Only Tools** on their server. Enter comma-separated original tool names
+in `readOnlyTools`. This does not grant access or override call limits.
+Only list tools that never change data and can run independently. Other
+calls run serially and block later reads. Results retain model call order.
 
 ### Pebble plugins
 
@@ -298,13 +313,26 @@ retry actions are rejected.
 
 ## Watch Transport
 
-Phone responses are limited to 6,000 characters and sent in chunks of at most
+Phone responses are limited to 6,000 characters or fewer at larger font sizes.
+Formatted text has a separate 7,500-byte budget before style closers and
+the truncation notice, leaving room for the prompt. Chunks contain at most
 400 UTF-8 bytes without splitting surrogate pairs. AppMessage sends retry up to
 three attempts. Response chunks carry sequence indexes so the watch ignores
 duplicates caused by retries, and transfer failures terminate the request with
 an error instead of leaving progress active. The watch debounces full text
 measurement while chunks arrive and performs a final layout when the response
-is complete.
+is complete. The first chunk appears immediately. Later chunks preserve the
+scroll position. Only the latest pending progress snapshot is kept.
+
+Saved chats use transfer IDs and packet indexes. The phone sends up to six
+titles per packet. BACK cancels a load. After 15 seconds without a packet,
+the watch reports failure instead of waiting indefinitely.
+
+Enable **Performance Diagnostics** to log model and tool timings, MCP cache
+hits, cached token counts when available, queue depth, message counts and
+watch text measurements. `firstChunkAckMs` measures time to the first watch
+acknowledgement, not screen paint. With streaming, transfer time includes
+generation after the first chunk.
 
 ## Response Sound
 

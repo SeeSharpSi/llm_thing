@@ -40,7 +40,7 @@ module.exports = {
     }
 
     function emptyServer() {
-      return { enabled: false, label: '', url: '', description: '', allowedTools: '', maxToolCalls: '', authorization: '', headers: [] };
+      return { enabled: false, label: '', url: '', description: '', allowedTools: '', readOnlyTools: '', maxToolCalls: '', authorization: '', headers: [] };
     }
 
     function normalizeHeaders(value) {
@@ -170,6 +170,7 @@ module.exports = {
           url: trim(server.url),
           description: trim(server.description),
           allowedTools: trim(server.allowedTools),
+          readOnlyTools: trim(server.readOnlyTools),
           maxToolCalls: trim(server.maxToolCalls),
           authorization: trim(server.authorization),
           headers: normalizeHeaders(server.headers)
@@ -195,6 +196,7 @@ module.exports = {
           url: trim(cards[i].querySelector('[data-mcp-field="url"]').value),
           description: trim(cards[i].querySelector('[data-mcp-field="description"]').value),
           allowedTools: trim(cards[i].querySelector('[data-mcp-field="allowedTools"]').value),
+          readOnlyTools: trim(cards[i].querySelector('[data-mcp-field="readOnlyTools"]').value),
           maxToolCalls: trim(cards[i].querySelector('[data-mcp-field="maxToolCalls"]').value),
           authorization: trim(cards[i].querySelector('[data-mcp-field="authorization"]').value),
           headers: collectHeaders(cards[i])
@@ -219,6 +221,8 @@ module.exports = {
           '<label><span class="mcp-label">URL</span><input type="url" data-mcp-field="url" placeholder="https://example.com/mcp" value="' + escapeHtml(server.url) + '" /></label>' +
           '<label><span class="mcp-label">Description</span><input type="text" data-mcp-field="description" placeholder="What this server helps with" value="' + escapeHtml(server.description) + '" /></label>' +
           '<label><span class="mcp-label">Allowed Tools</span><input type="text" data-mcp-field="allowedTools" placeholder="ask_question,read_wiki_structure" value="' + escapeHtml(server.allowedTools) + '" /></label>' +
+          '<label><span class="mcp-label">Independent Read-Only Tools</span><input type="text" data-mcp-field="readOnlyTools" placeholder="lookup,search" value="' + escapeHtml(server.readOnlyTools) + '" /></label>' +
+          '<p>Only list trusted tools that can run in parallel without changing data. Leave blank for serial calls.</p>' +
           '<label><span class="mcp-label">Max Tool Calls</span><input type="number" data-mcp-field="maxToolCalls" min="0" step="1" placeholder="Global only" value="' + escapeHtml(server.maxToolCalls) + '" /></label>' +
           '<label><span class="mcp-label">Auth Token</span><input type="password" data-mcp-field="authorization" placeholder="Optional OAuth token" value="' + escapeHtml(server.authorization) + '" /></label>' +
           '<div class="mcp-header-list" data-mcp-header-list>' + renderHeaders(server.headers) + '</div>' +

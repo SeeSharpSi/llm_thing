@@ -97,6 +97,19 @@ static void test_response_truncation(void) {
   EXPECT_TRUE(truncated);
   EXPECT_TRUE(strstr(buffer, "\n\n[Truncated]") != NULL);
   EXPECT_EQ_INT(buffer[sizeof(buffer) - 1], 0);
+
+  char turn[8192] = "\003prompt\004\n";
+  char chunk[400] = "";
+  truncated = false;
+  for (int i = 0; i < 133; i++) { strcat(chunk, "\xe4\xb8\xad"); }
+  for (int i = 0; i < 23; i++) {
+    llm_response_append(turn, sizeof(turn), &truncated, '\003', chunk);
+  }
+  EXPECT_TRUE(truncated);
+  EXPECT_TRUE(strncmp(turn, "\003prompt\004\n", 9) == 0);
+  const char *notice = strstr(turn, "\n\n[Truncated]");
+  EXPECT_TRUE(notice && (notice - turn - 9) % 3 == 0);
+  EXPECT_TRUE(notice && notice[13] == '\0');
 }
 
 static void test_response_trim(void) {

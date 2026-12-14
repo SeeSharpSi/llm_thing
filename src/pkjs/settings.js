@@ -16,7 +16,9 @@ var DEFAULT_SETTINGS = {
   Model: 'gpt-4.1-mini',
   RequestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
   McpDiscoveryTimeoutMs: DEFAULT_MCP_DISCOVERY_TIMEOUT_MS,
-  SystemPrompt: 'The current date-time is $DATETIME. You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists.',
+  SystemPrompt: 'You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists. The current date-time is $DATETIME.',
+  PerformanceDiagnostics: false,
+  StreamResponses: false,
   ShowThinking: false,
   ShowInputContextSize: false,
   ShowOutputContextSize: false,
@@ -46,8 +48,10 @@ var DEFAULT_SETTINGS = {
   PluginActionsJson: '[]'
 };
 
+var diagnostics = false;
+
 function logDebug(message) {
-  console.log('[llm_thing] ' + message);
+  if (diagnostics) { console.log('[llm_thing] ' + message); }
 }
 
 function clampNumber(value, min, max, fallback) {
@@ -111,6 +115,8 @@ function extend(base, extra) {
     }
   }
 
+  result.PerformanceDiagnostics = result.PerformanceDiagnostics === true || result.PerformanceDiagnostics === 1 || result.PerformanceDiagnostics === '1';
+  result.StreamResponses = result.StreamResponses === true || result.StreamResponses === 1 || result.StreamResponses === '1';
   result.ShowThinking = result.ShowThinking === true || result.ShowThinking === 1 || result.ShowThinking === '1';
   result.ShowInputContextSize = result.ShowInputContextSize === true || result.ShowInputContextSize === 1 || result.ShowInputContextSize === '1';
   result.ShowOutputContextSize = result.ShowOutputContextSize === true || result.ShowOutputContextSize === 1 || result.ShowOutputContextSize === '1';
@@ -142,15 +148,25 @@ function extend(base, extra) {
 }
 
 function loadSettings() {
+  var settings;
   try {
-    return extend(DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+    settings = extend(DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
   } catch (e) {
-    return extend(DEFAULT_SETTINGS, null);
+    settings = extend(DEFAULT_SETTINGS, null);
   }
+  diagnostics = settings.PerformanceDiagnostics;
+  return settings;
 }
 
 function saveSettings(settings) {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(extend(DEFAULT_SETTINGS, settings)));
+  try {
+    var normalized = extend(DEFAULT_SETTINGS, settings);
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(normalized));
+    diagnostics = normalized.PerformanceDiagnostics;
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 function trim(value) {
@@ -187,7 +203,7 @@ function truncate(value, maxLength) {
     return value;
   }
 
-  return value.substring(0, maxLength - 3) + '...';
+  return value.substring(0, maxLength - 3).replace(/[\ud800-\udbff]$/, '') + '...';
 }
 
 function collectTextFromContent(content) {

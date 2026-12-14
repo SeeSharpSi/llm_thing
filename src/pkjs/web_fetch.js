@@ -19,7 +19,7 @@ function decodeEntities(value) {
     var number;
     if (lower.charAt(0) === '#') {
       number = lower.charAt(1) === 'x' ? parseInt(lower.substring(2), 16) : parseInt(lower.substring(1), 10);
-      if (isNaN(number) || number < 0 || number > 0x10FFFF || number >= 0xD800 && number <= 0xDFFF) {
+      if (isNaN(number) || number <= 0 || number > 0x10FFFF || number >= 0xD800 && number <= 0xDFFF) {
         return match;
       }
       if (number > 0xFFFF) {
@@ -37,7 +37,7 @@ function normalizeText(value) {
 }
 
 function htmlToMarkdown(source) {
-  var text = String(source || '').substring(0, MAX_SOURCE_CHARS);
+  var text = String(source || '').substring(0, MAX_SOURCE_CHARS).replace(/\u0000/g, '');
   var title = '';
   var links = [];
   var match;
@@ -85,6 +85,7 @@ function htmlToMarkdown(source) {
   }
   text = text.replace(/\u0000(\d+)\u0000/g, function(all, index) {
     var link = links[parseInt(index, 10)];
+    if (!link) { return ''; }
     return '[' + link.text + '](' + link.href + ')';
   });
   return trim(text).replace(/\n{3,}/g, '\n\n');
@@ -148,7 +149,11 @@ function isSafeUrl(url) {
   if (host === 'localhost' || /\.localhost$|\.local$/.test(host) || host === 'metadata.google.internal') {
     return false;
   }
-  return !isPrivateIpv4(host);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return !/(^|\.)0\d/.test(host) && !isPrivateIpv4(host) &&
+      !/^(?:192\.0\.|198\.(?:18|19)\.|198\.51\.100\.|203\.0\.113\.)/.test(host);
+  }
+  return /\.[a-z][a-z0-9-]*$/i.test(host) && !/\.(?:internal|lan|home|localdomain|arpa|0x[0-9a-f]+)$/.test(host);
 }
 
 function safeSlice(text, offset, limit) {
@@ -184,6 +189,12 @@ function fetchUrl(args, requestId, watch, callback) {
   var limit = boundedNumber(args && args.limit, 1, MAX_LIMIT, DEFAULT_LIMIT);
   var request;
 
+  var complete = callback;
+  callback = function(error, result) {
+    var done = complete;
+    complete = null;
+    if (done) { done(error, result); }
+  };
   if (!isSafeUrl(url)) {
     callback('URL must be a valid HTTP(S) URL');
     return;
@@ -208,8 +219,18 @@ function fetchUrl(args, requestId, watch, callback) {
       callback('Web fetch HTTP ' + request.status);
       return;
     }
-    source = String(request.responseText || '');
-    callback(null, sliceResult(htmlToMarkdown(source), offset, limit, source.length > MAX_SOURCE_CHARS));
+    var result;
+    try {
+      if (request.responseURL && !isSafeUrl(request.responseURL)) {
+        throw new Error('Unsafe destination');
+      }
+      source = String(request.responseText || '');
+      result = sliceResult(htmlToMarkdown(source), offset, limit, source.length > MAX_SOURCE_CHARS);
+    } catch (e) {
+      callback('Web fetch destination or content rejected');
+      return;
+    }
+    callback(null, result);
   };
   request.onerror = function() {
     watch.untrackXhr(requestId, request);

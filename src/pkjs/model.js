@@ -4,6 +4,8 @@ var tools = require('./tools');
 var chatStore = require('./chat_store');
 var endpointCache = require('./endpoint_cache');
 var opencodeSession = require('./opencode_session');
+var responseStream = require('./response_stream');
+var streamBuffered = false;
 
 var CANDIDATE_PROTOCOL_ORDER = ['responses', 'chat', 'messages'];
 var CANONICAL_SUFFIX_BY_PROTOCOL = {
@@ -149,6 +151,14 @@ function buildToolInstructions(toolDefinitions, maxToolCalls, nativeTools) {
 }
 
 function buildSystemPrompt(settings, toolInstructions) {
+  var standard = common.DEFAULT_SETTINGS.SystemPrompt;
+  var clock = 'The current date-time is $DATETIME.';
+  var instructions = standard.replace(clock, '').trim();
+  if (settings.SystemPrompt === standard || settings.SystemPrompt === clock + ' ' + instructions) {
+    return instructions + (toolInstructions || '') +
+      (toolInstructions && toolInstructions.indexOf('\nCurrent phone date/time: ') >= 0 ? '' :
+        '\n' + expandSystemPromptVariables(clock));
+  }
   var prompt = expandSystemPromptVariables(settings.SystemPrompt);
   return prompt + (toolInstructions || '');
 }
@@ -494,6 +504,8 @@ function rememberChatTurn(settings, userText, assistantText) {
   saved = chatStore.saveChatHistory(s_active_chat_id, s_saved_chat_history);
   if (saved) {
     s_active_chat_id = saved.id;
+  } else {
+    watch.sendMessage({ SettingsError: 'Chat not saved. Check phone storage.' });
   }
 }
 
@@ -903,11 +915,12 @@ function deleteSavedChat(chatId) {
 }
 
 function deleteAllSavedChats() {
+  if (chatStore.deleteAllChats() === false) { return false; }
   invalidateConversationGeneration();
-  chatStore.deleteAllChats();
   s_active_chat_id = null;
   s_saved_chat_history = [];
   opencodeSession.rotateConversationSessionId();
+  return true;
 }
 
 function normalizeToolParameters(parameters) {
@@ -1158,6 +1171,11 @@ function parseRetryAfterMs(request) {
     return 0;
   }
 
+  raw = common.trim(raw);
+  if (!/^\d+$/.test(raw)) {
+    var date = /^[A-Za-z]{3}/.test(raw) ? Date.parse(raw) : NaN;
+    return isNaN(date) ? 0 : Math.min(common.MAX_RETRY_AFTER_MS, Math.max(0, date - Date.now()));
+  }
   seconds = parseInt(raw, 10);
   if (isNaN(seconds) || seconds < 0) {
     return 0;
@@ -1176,6 +1194,7 @@ function requestModel(settings, conversation, requestId, options, callback) {
   var done = false;
   var reasoningSummarySkipped = false;
   var transientRetried = false;
+  var streamRetried = false;
   var plan = buildEndpointPlan(settings);
   var completionContext = s_active_completion && s_active_completion.requestId === requestId ? s_active_completion : null;
 
@@ -1219,9 +1238,32 @@ function requestModel(settings, conversation, requestId, options, callback) {
       requestOptions.skipReasoningSummary = true;
     }
     includeReasoningSummary = shouldRequestReasoningSummary(attemptSettings, requestOptions);
-    body = JSON.stringify(buildBody(attemptSettings, conversation, requestOptions));
+    var started = Date.now();
+    var payload = buildBody(attemptSettings, conversation, requestOptions);
+    var stream;
+    var receivedProgress = false;
+    if (settings.StreamResponses && options.allowStream && !settings.ShowThinking &&
+        !streamBuffered && !streamRetried && candidate.protocol === 'responses' &&
+        'onprogress' in request) {
+      stream = responseStream.create(function(text) {
+        watch.previewResponse(requestId, settings, stripThinking(text));
+      });
+      payload.stream = true;
+      request.onprogress = function() {
+        if (done || !isCurrentCompletion(completionContext) || request.status !== 200) { return; }
+        try {
+          if (request.responseText) {
+            receivedProgress = true;
+            stream.read(request.responseText, false);
+          }
+        } catch (e) {
+          streamBuffered = true;
+        }
+      };
+    }
+    body = JSON.stringify(payload);
 
-    common.logDebug('llm request endpoint=' + attemptSettings.Endpoint + ' model=' + attemptSettings.Model + ' mode=' + endpointProtocol(attemptSettings) + ' nativeTools=' + (requestOptions.nativeTools ? '1' : '0') + ' tools=' + ((requestOptions.toolDefinitions && requestOptions.toolDefinitions.length) || 0) + ' reasoningSummary=' + (includeReasoningSummary ? '1' : '0') + ' messages=' + conversation.length + ' bytes=' + body.length + ' timeoutMs=' + attemptSettings.RequestTimeoutMs);
+    common.logDebug('llm request mode=' + endpointProtocol(attemptSettings) + ' nativeTools=' + (requestOptions.nativeTools ? '1' : '0') + ' tools=' + ((requestOptions.toolDefinitions && requestOptions.toolDefinitions.length) || 0) + ' reasoningSummary=' + (includeReasoningSummary ? '1' : '0') + ' messages=' + conversation.length + ' bytes=' + body.length + ' timeoutMs=' + attemptSettings.RequestTimeoutMs);
 
     request.open('POST', attemptSettings.Endpoint, true);
     request.setRequestHeader('Content-Type', 'application/json');
@@ -1246,6 +1288,14 @@ function requestModel(settings, conversation, requestId, options, callback) {
         return;
       }
 
+      if (stream) { request.onprogress = null; }
+      if (settings.PerformanceDiagnostics) { common.logDebug('performance modelMs=' + (Date.now() - started)); }
+      if (stream && (request.status === 400 || request.status === 422) &&
+          /stream/i.test(request.responseText || '')) {
+        streamRetried = true;
+        attempt(candidateIndex, skipReasoningSummary);
+        return;
+      }
       common.logDebug('llm response status=' + request.status + ' bytes=' + String(request.responseText || '').length);
 
       if (request.status < 200 || request.status >= 300) {
@@ -1279,12 +1329,27 @@ function requestModel(settings, conversation, requestId, options, callback) {
       }
 
       try {
-        json = JSON.parse(request.responseText);
+        if (stream && !receivedProgress) { streamBuffered = true; }
+        if (stream && !/^\s*\{/.test(request.responseText)) {
+          json = stream.read(request.responseText + '\n\n', true);
+          if (!json) { throw new Error('Incomplete response stream'); }
+        } else {
+          json = JSON.parse(request.responseText);
+        }
       } catch (e) {
+        if (stream) {
+          streamRetried = true;
+          attempt(candidateIndex, skipReasoningSummary);
+          return;
+        }
         finishOnce('Bad JSON response');
         return;
       }
 
+      if (settings.PerformanceDiagnostics && json && json.usage) {
+        var details = json.usage.input_tokens_details || json.usage.prompt_tokens_details || {};
+        common.logDebug('performance cachedTokens=' + (Number(details.cached_tokens) || 0));
+      }
       if (plan.rotationActive) {
         endpointCache.remember(plan.originalEndpoint, attemptSettings.Model, cacheProtocolNameFromInternal(candidate.protocol));
       }
@@ -1293,6 +1358,7 @@ function requestModel(settings, conversation, requestId, options, callback) {
     };
 
     request.onerror = function() {
+      if (stream) { streamRetried = true; request.onprogress = null; }
       watch.untrackXhr(requestId, request);
       if (!isCurrentCompletion(completionContext)) {
         return;
@@ -1308,6 +1374,7 @@ function requestModel(settings, conversation, requestId, options, callback) {
     };
 
     request.ontimeout = function() {
+      if (stream) { streamRetried = true; request.onprogress = null; }
       watch.untrackXhr(requestId, request);
       if (!isCurrentCompletion(completionContext)) {
         return;
@@ -2544,6 +2611,7 @@ function requestFinalAfterToolCap(requestId, settings, conversation, toolDefinit
 
 function completeWithTools(requestId, settings, conversation, toolDefinitions, toolMap, mode, round, usedToolCalls, mcpToolCallCounts, thinkingTrace, remainingToolResultChars, callback) {
   var requestOptions = mode === 'native' ? { nativeTools: true, toolDefinitions: toolDefinitions } : {};
+  requestOptions.allowStream = !toolDefinitions.length && !Object.keys(toolMap).length;
   var completionContext = s_active_completion && s_active_completion.requestId === requestId ? s_active_completion : null;
 
   if (!isCurrentCompletion(completionContext)) {
@@ -2618,7 +2686,9 @@ function completeWithTools(requestId, settings, conversation, toolDefinitions, t
     if (toolCalls.length) {
       completionContext.toolsStarted = true;
     }
+    var toolStart = Date.now();
     tools.runToolCalls(requestId, toolCalls, toolMap, function(results) {
+      if (settings.PerformanceDiagnostics) { common.logDebug('performance toolBatchMs=' + (Date.now() - toolStart)); }
       if (!isCurrentCompletion(completionContext)) {
         return;
       }
@@ -2672,11 +2742,12 @@ function finishToolCompletion(context, settings, conversation, toolDefinitions, 
 
 function startCompletion(context, settings) {
   var requestId = context.requestId;
+  if (settings.PerformanceDiagnostics) { watch.startMetrics(requestId); }
   var userText = context.userText;
   var conversation;
   var toolInstructions;
 
-  common.logDebug('request start id=' + requestId + ' textChars=' + String(userText || '').length + ' endpoint=' + settings.Endpoint + ' model=' + settings.Model + ' maxToolCalls=' + settings.MaxToolCalls + ' preserveChats=' + (settings.PreserveChats ? '1' : '0') + ' geoTool=' + settings.GeolocationToolEnabled + ' timelineTool=' + settings.TimelineToolEnabled + ' healthTool=' + settings.HealthToolEnabled + ' history=' + context.historyAtStart.length);
+  common.logDebug('request start id=' + requestId + ' textChars=' + String(userText || '').length + ' maxToolCalls=' + settings.MaxToolCalls + ' preserveChats=' + (settings.PreserveChats ? '1' : '0') + ' geoTool=' + settings.GeolocationToolEnabled + ' timelineTool=' + settings.TimelineToolEnabled + ' healthTool=' + settings.HealthToolEnabled + ' history=' + context.historyAtStart.length);
   watch.progressStart(requestId, 'Working', '');
 
   if (!settings.Endpoint) {
@@ -2704,7 +2775,9 @@ function startCompletion(context, settings) {
 
   watch.progressSet(requestId, 'Finding tools', '');
   context.discoveryPending = true;
+  var discoveryStart = Date.now();
   tools.discoverPhoneTools(settings, requestId, function(error, discoveredTools, toolMap, unavailableServers) {
+    if (settings.PerformanceDiagnostics) { common.logDebug('performance discoveryMs=' + (Date.now() - discoveryStart)); }
     var mode;
     var unavailableDetail;
 

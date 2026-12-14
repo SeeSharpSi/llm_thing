@@ -1265,6 +1265,20 @@ test('custom compatible endpoint omits store and encrypted_content', function() 
   assert.equal(body.reasoning.summary, 'auto');
 });
 
+test('HTTP-date Retry-After waits up to the configured cap', function() {
+  var timers = installFakeTimers();
+  try {
+    var harness = createHarness({ useGlobalTimers: true });
+    harness.model.requestCompletion(40, 'Hi');
+    FakeXMLHttpRequest.last().respond(429, 'wait', {
+      'Retry-After': new Date(Date.now() + 60000).toUTCString()
+    });
+    assert.equal(timers.timers[0].delay, 5000);
+    timers.runAll();
+    assert.equal(FakeXMLHttpRequest.instances.length, 2);
+  } finally { timers.restore(); }
+});
+
 test('HTTP 429 retries once honoring Retry-After then succeeds', function() {
   var harness = createHarness({ settings: { MaxToolCalls: 0 } });
   harness.model.requestCompletion(40, 'Hi');

@@ -214,6 +214,10 @@ static int32_t s_scroll_text_height;
 static int32_t s_latest_prompt_y;
 #if defined(PBL_MICROPHONE)
 static uint16_t s_past_chat_count;
+static uint32_t s_past_transfer_id;
+static uint32_t s_past_packet;
+static AppTimer *s_past_timeout;
+static bool s_past_transcript;
 static char s_request_elapsed[REQUEST_ELAPSED_BUFFER_SIZE];
 static int16_t s_progress_detail_first_line_height;
 static int16_t s_progress_detail_line_pitch;
@@ -241,6 +245,10 @@ static bool s_launched_from_quick_launch;
 static bool s_quick_launch_dictation_started;
 static bool s_response_truncated;
 static bool s_progress_mode;
+static bool s_batch_progress;
+static bool s_diagnostics;
+static uint32_t s_measure_count;
+static bool s_partial_response;
 static bool s_show_input_context_size;
 static bool s_show_output_context_size;
 static bool s_preserve_chats;
@@ -295,6 +303,7 @@ static bool prv_show_approval(uint32_t request_id, uint32_t approval_id,
                               const char *detail);
 #if defined(PBL_MICROPHONE)
 static void prv_update_request_elapsed(void);
+static void prv_end_past_transfer(void);
 #endif
 #if defined(PBL_TOUCH)
 static void prv_touch_momentum_timer_callback(void *context);
@@ -368,6 +377,7 @@ static uint32_t prv_uint32_from_tuple(Tuple *tuple, uint32_t fallback) {
 }
 
 static void prv_update_progress_context_layers(void) {
+  if (s_batch_progress) { return; }
   if (s_progress_input_context_layer) {
     text_layer_set_text(s_progress_input_context_layer, s_progress_input_context);
     layer_set_hidden(text_layer_get_layer(s_progress_input_context_layer),
@@ -764,6 +774,7 @@ static int16_t prv_layout_measure_text(const char *text, size_t length,
   ResponseFontMetrics *metrics = prv_font_metrics(size, bold);
   (void)context;
 
+  s_measure_count++;
   prv_copy_text_run(text, length);
   return prv_measure_text_width(s_text_run, metrics->font);
 }
@@ -829,6 +840,7 @@ static void prv_update_scroll_text(void) {
   int32_t text_height = measured_height + s_font_size + TEXT_BOTTOM_PADDING;
   int32_t scroll_height;
 
+  int32_t previous_prompt_y = s_latest_prompt_y;
   s_latest_prompt_y = s_text_layout.latest_prompt_y;
 
   if (text_height < s_min_text_height) {
@@ -849,6 +861,16 @@ static void prv_update_scroll_text(void) {
   layer_set_frame(s_text_layer, GRect(0, 0, s_text_layer_width, scroll_height));
   layer_mark_dirty(s_text_layer);
   scroll_layer_set_content_size(s_scroll_layer, GSize(s_text_layer_width, scroll_height));
+#if defined(PBL_MICROPHONE)
+  // Evicting an older turn shifts the current prompt up during delivery.
+  if (s_request_active && s_partial_response && previous_prompt_y > s_latest_prompt_y) {
+    GPoint offset = scroll_layer_get_content_offset(s_scroll_layer);
+    int32_t y = offset.y + previous_prompt_y - s_latest_prompt_y;
+    scroll_layer_set_content_offset(s_scroll_layer, GPoint(0, y < 0 ? y : 0), false);
+  }
+#else
+  (void)previous_prompt_y;
+#endif
 }
 
 static void prv_text_layout_timer_callback(void *context) {
@@ -1068,25 +1090,26 @@ static void prv_draw_home_screen(GContext *ctx, GRect bounds) {
   card_height = bounds.size.h - (margin * 2);
   card = GRect(margin, margin, card_width, card_height);
   center_x = card.origin.x + (card.size.w / 2);
-  y = card.origin.y + 10;
+  bool compact = card_height < 177;
+  y = card.origin.y + (compact ? 0 : 10);
 
   graphics_context_set_fill_color(ctx, s_background_color);
   graphics_fill_rect(ctx, card, HOME_CARD_RADIUS, GCornersAll);
 
   prv_draw_home_centered_text(ctx, "LLM Thing", fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD),
       GRect(card.origin.x + 8, y, card.size.w - 16, 28));
-  y += 34;
+  y += compact ? 29 : 34;
 
   graphics_context_set_fill_color(ctx, s_bold_text_color);
   graphics_fill_rect(ctx, GRect(card.origin.x + 26, y, card.size.w - 52, 3), 1, GCornersAll);
-  y += 21;
+  y += compact ? 7 : 21;
 
   prv_draw_home_button(ctx, "SELECT", GRect(center_x - (HOME_BUTTON_WIDTH / 2), y,
       HOME_BUTTON_WIDTH, HOME_BUTTON_HEIGHT));
   y += HOME_BUTTON_HEIGHT + 2;
   prv_draw_home_centered_text(ctx, "Dictate a prompt", fonts_get_system_font(FONT_KEY_GOTHIC_18),
       GRect(card.origin.x + 8, y, card.size.w - 16, 20));
-  y += 40;
+  y += compact ? 26 : 40;
 
   prv_draw_home_button(ctx, past_chats_available ? "DOWN" : "UP/DOWN", GRect(center_x - (HOME_BUTTON_WIDTH / 2), y,
       HOME_BUTTON_WIDTH, HOME_BUTTON_HEIGHT));
@@ -1145,7 +1168,9 @@ static void prv_schedule_progress_loading_timer(void) {
     return;
   }
 
-  s_progress_loading_timer = app_timer_register(PROGRESS_LOADING_TIMER_MS, prv_progress_loading_timer_callback, NULL);
+  uint32_t delay = PROGRESS_LOADING_TIMER_MS;
+  if (s_progress_loading_frame >= 10000 / PROGRESS_LOADING_TIMER_MS) { delay *= 2; }
+  s_progress_loading_timer = app_timer_register(delay, prv_progress_loading_timer_callback, NULL);
 }
 
 static void prv_stop_progress_loading(void) {
@@ -1299,6 +1324,7 @@ static int16_t prv_progress_detail_line_cap(int16_t max_height) {
 #endif
 
 static void prv_update_progress_text(void) {
+  if (s_batch_progress) { return; }
   int16_t history_height = 0;
   int16_t title_height;
   int16_t detail_height = 0;
@@ -1442,7 +1468,7 @@ static void prv_update_request_elapsed(void) {
   s_request_elapsed_seconds = elapsed;
   snprintf(s_request_elapsed, sizeof(s_request_elapsed), "%lus",
       (unsigned long)elapsed);
-  prv_update_progress_text();
+  if (s_progress_timer_layer) { text_layer_set_text(s_progress_timer_layer, s_request_elapsed); }
 }
 #endif
 
@@ -1529,6 +1555,11 @@ static void prv_append_prompt(const char *text) {
   prv_show_response_view();
   s_home_screen_visible = false;
   s_response_truncated = false;
+  // Make space before writing a new prompt marker, even after a full turn.
+  while (strlen(s_response) + strlen(text) + 7 >= sizeof(s_response) &&
+         llm_response_trim_oldest_turn(s_response, &s_response_truncated, TEXT_PROMPT_ON)) {
+    prv_invalidate_text_layout();
+  }
 
   if (!s_chat_started) {
     prv_invalidate_text_layout();
@@ -1909,7 +1940,6 @@ static void prv_progress_reset(void) {
   s_progress_history[0] = '\0';
   s_progress_input_context[0] = '\0';
   s_progress_output_context[0] = '\0';
-  prv_update_scroll_text();
   prv_update_progress_text();
   prv_update_progress_context_layers();
   prv_set_progress_visible(true);
@@ -1981,6 +2011,14 @@ static void prv_append_response(const char *text) {
 #if defined(PBL_MICROPHONE)
   if (s_request_active) {
     prv_append_text_limited(text);
+    if (!s_partial_response) {
+      s_partial_response = true;
+      prv_show_response_view();
+      prv_flush_scroll_text_update();
+      prv_scroll_to_latest_prompt(false);
+    } else {
+      prv_schedule_scroll_text_update();
+    }
     return;
   }
 #endif
@@ -2017,6 +2055,8 @@ static void prv_send_cancel_message(uint32_t request_id) {
 
 static void prv_start_request_clock(void) {
   s_request_started_at = (uint32_t)time(NULL);
+  s_diagnostics = false;
+  s_measure_count = 0;
   s_request_elapsed_seconds = UINT32_MAX;
   prv_update_request_elapsed();
 }
@@ -2059,6 +2099,8 @@ static void prv_send_retry_request(void) {
 
   prv_approval_cancel_request();
   s_request_id = next_request_id;
+  prv_end_past_transfer();
+  s_partial_response = false;
   s_request_active = true;
   s_retry_available = false;
   llm_response_transfer_start_request(&s_response_transfer, s_request_id);
@@ -2140,6 +2182,8 @@ static void prv_send_request(const char *text) {
 
   prv_approval_cancel_request();
   s_request_id = next_request_id;
+  prv_end_past_transfer();
+  s_partial_response = false;
   s_request_active = true;
   s_retry_available = false;
   llm_response_transfer_start_request(&s_response_transfer, s_request_id);
@@ -2267,6 +2311,53 @@ static void prv_set_past_chats_status(const char *text, bool loading) {
   prv_reload_past_chats_menu();
 }
 
+static void prv_end_past_transfer(void) {
+  s_past_transcript = false;
+  if (s_past_timeout) {
+    app_timer_cancel(s_past_timeout);
+    s_past_timeout = NULL;
+  }
+  s_past_transfer_id++;
+}
+
+static void prv_cancel_past_transfer(void) {
+  DictionaryIterator *iter;
+  uint32_t id = s_past_transfer_id;
+  prv_end_past_transfer();
+  if (app_message_outbox_begin(&iter) == APP_MSG_OK && iter &&
+      dict_write_uint32(iter, MESSAGE_KEY_PastTransferCancel, id) == DICT_OK) {
+    dict_write_end(iter);
+    app_message_outbox_send();
+  }
+}
+
+static void prv_past_transfer_failed(void) {
+  prv_cancel_past_transfer();
+  s_past_chat_count = 0;
+  if (s_past_chats_menu_layer) {
+    prv_set_past_chats_status("Load failed. Reopen.", false);
+  } else {
+    prv_append_notice("Saved chat transfer failed. Reopen past chats.");
+  }
+}
+
+static void prv_past_timeout_callback(void *context) {
+  (void)context;
+  s_past_timeout = NULL;
+  prv_past_transfer_failed();
+}
+
+static void prv_arm_past_timeout(void) {
+  if (s_past_timeout) { app_timer_cancel(s_past_timeout); }
+  s_past_timeout = app_timer_register(15000, prv_past_timeout_callback, NULL);
+}
+
+static DictionaryResult prv_start_past_transfer(DictionaryIterator *iter) {
+  prv_end_past_transfer();
+  s_past_packet = 0;
+  return dict_write_uint32(iter, MESSAGE_KEY_PastTransferId, s_past_transfer_id);
+}
+
 static bool prv_send_past_chats_request_message(void) {
   DictionaryIterator *iter;
   AppMessageResult result = app_message_outbox_begin(&iter);
@@ -2278,6 +2369,7 @@ static bool prv_send_past_chats_request_message(void) {
   }
 
   write_result = dict_write_uint8(iter, MESSAGE_KEY_PastChatsRequest, 1);
+  if (write_result == DICT_OK) { write_result = prv_start_past_transfer(iter); }
   if (write_result != DICT_OK) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "past chats dictionary write failed result=%d", write_result);
     return false;
@@ -2290,6 +2382,7 @@ static bool prv_send_past_chats_request_message(void) {
     return false;
   }
 
+  prv_arm_past_timeout();
   return true;
 }
 
@@ -2304,6 +2397,7 @@ static bool prv_send_past_chat_id_message(uint32_t key, const char *id) {
   }
 
   write_result = dict_write_cstring(iter, key, id ? id : "");
+  if (write_result == DICT_OK) { write_result = prv_start_past_transfer(iter); }
   if (write_result != DICT_OK) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "past chat id dictionary write failed result=%d", write_result);
     return false;
@@ -2316,6 +2410,7 @@ static bool prv_send_past_chat_id_message(uint32_t key, const char *id) {
     return false;
   }
 
+  prv_arm_past_timeout();
   return true;
 }
 
@@ -2331,6 +2426,8 @@ static void prv_request_past_chats(void) {
 static void prv_send_past_chat_load(const char *id) {
   if (!prv_send_past_chat_id_message(MESSAGE_KEY_PastChatLoad, id)) {
     prv_set_response("Could not load saved chat.");
+  } else {
+    s_past_transcript = true;
   }
 }
 
@@ -2444,6 +2541,7 @@ static void prv_past_chats_select_click(MenuLayer *menu_layer, MenuIndex *cell_i
   }
 
   snprintf(id, sizeof(id), "%s", s_past_chats[cell_index->row].id);
+  prv_end_past_transfer();
   window_stack_pop(true);
   prv_send_past_chat_load(id);
 }
@@ -2480,6 +2578,7 @@ static void prv_past_chats_window_load(Window *window) {
 static void prv_past_chats_window_unload(Window *window) {
   (void)window;
 
+  if (s_past_timeout && !s_past_transcript) { prv_cancel_past_transfer(); }
   menu_layer_destroy(s_past_chats_menu_layer);
   s_past_chats_menu_layer = NULL;
 }
@@ -3030,7 +3129,12 @@ static void prv_select_click_handler(ClickRecognizerRef recognizer, void *contex
 static void prv_back_click_handler(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
-  if (s_request_active) {
+  if (s_past_transcript) {
+    prv_cancel_past_transfer();
+    s_chat_reset_pending = true;
+    s_chat_started = false;
+    prv_show_home_screen();
+  } else if (s_request_active) {
     prv_cancel_active_request();
   } else {
     window_stack_pop(true);
@@ -3085,6 +3189,15 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
     APP_LOG(APP_LOG_LEVEL_DEBUG, "stale request payload id=%lu current=%lu; filtering response lifecycle", (unsigned long)message_request_id, (unsigned long)s_request_id);
   }
 
+  Tuple *settings_error = dict_find(iter, MESSAGE_KEY_SettingsError);
+  if (settings_error && settings_error->type == TUPLE_CSTRING) {
+#if defined(PBL_MICROPHONE)
+    if (!s_request_active) { prv_append_notice(settings_error->value->cstring); }
+#else
+    prv_set_response(settings_error->value->cstring);
+#endif
+    return;
+  }
   Tuple *font_size_t = dict_find(iter, MESSAGE_KEY_FontSize);
   if (font_size_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "font size update");
@@ -3201,6 +3314,42 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
   }
 
 #if defined(PBL_MICROPHONE)
+  Tuple *past_id = dict_find(iter, MESSAGE_KEY_PastTransferId);
+  if (past_id) {
+    if (prv_uint32_from_tuple(past_id, 0) != s_past_transfer_id) { return; }
+    if (!dict_find(iter, MESSAGE_KEY_PastChatDeleted) && !dict_find(iter, MESSAGE_KEY_PastChatsError)) {
+      uint32_t packet = prv_uint32_from_tuple(dict_find(iter, MESSAGE_KEY_PastPacketIndex), UINT32_MAX);
+      if (packet < s_past_packet) { return; }
+      if (packet != s_past_packet) {
+        prv_past_transfer_failed();
+        return;
+      }
+      s_past_packet++;
+      prv_arm_past_timeout();
+    }
+  }
+  Tuple *rows = dict_find(iter, MESSAGE_KEY_PastChatRows);
+  if (rows && past_id && rows->type == TUPLE_CSTRING) {
+    const char *start = rows->value->cstring;
+    while (*start && s_past_chat_count < PAST_CHAT_MAX_ITEMS) {
+      const char *tab = strchr(start, '\t');
+      const char *end = strchr(start, '\n');
+      if (!end) { end = start + strlen(start); }
+      if (!tab || tab <= start || tab >= end || tab - start >= PAST_CHAT_ID_SIZE ||
+          end - tab > PAST_CHAT_TITLE_SIZE) {
+        prv_past_transfer_failed();
+        return;
+      }
+      PastChatItem *chat = &s_past_chats[s_past_chat_count++];
+      memcpy(chat->id, start, tab - start);
+      chat->id[tab - start] = '\0';
+      memcpy(chat->title, tab + 1, end - tab - 1);
+      chat->title[end - tab - 1] = '\0';
+      start = *end ? end + 1 : end;
+    }
+    prv_reload_past_chats_menu();
+    return;
+  }
   Tuple *past_chats_reset_t = dict_find(iter, MESSAGE_KEY_PastChatsReset);
   if (past_chats_reset_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "past chats reset");
@@ -3222,13 +3371,15 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
 
   Tuple *past_chats_done_t = dict_find(iter, MESSAGE_KEY_PastChatsDone);
   if (past_chats_done_t) {
+    prv_end_past_transfer();
     APP_LOG(APP_LOG_LEVEL_DEBUG, "past chats done count=%u", s_past_chat_count);
     prv_set_past_chats_status(s_past_chat_count > 0 ? "" : "No saved chats", false);
   }
 
   Tuple *past_chats_error_t = dict_find(iter, MESSAGE_KEY_PastChatsError);
   if (past_chats_error_t) {
-    APP_LOG(APP_LOG_LEVEL_ERROR, "past chats error: %s", past_chats_error_t->value->cstring);
+    prv_end_past_transfer();
+    APP_LOG(APP_LOG_LEVEL_ERROR, "past chats error");
     s_past_chat_count = 0;
     if (s_past_chats_menu_layer) {
       prv_set_past_chats_status(past_chats_error_t->value->cstring, false);
@@ -3239,7 +3390,7 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
 
   Tuple *past_chat_deleted_t = dict_find(iter, MESSAGE_KEY_PastChatDeleted);
   if (past_chat_deleted_t) {
-    APP_LOG(APP_LOG_LEVEL_DEBUG, "past chat deleted id=%s", past_chat_deleted_t->value->cstring);
+    APP_LOG(APP_LOG_LEVEL_DEBUG, "past chat deleted");
     prv_set_past_chats_status("Deleted", false);
   }
 
@@ -3270,6 +3421,7 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
 
   Tuple *past_chat_text_done_t = dict_find(iter, MESSAGE_KEY_PastChatTextDone);
   if (past_chat_text_done_t) {
+    prv_end_past_transfer();
     APP_LOG(APP_LOG_LEVEL_DEBUG, "past chat text done chars=%u", (unsigned int)strlen(s_response));
     s_chat_started = true;
     s_chat_reset_pending = false;
@@ -3289,10 +3441,16 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
     if (reset_t) {
       APP_LOG(APP_LOG_LEVEL_DEBUG, "response reset");
       // A reset may rewind an active transfer, never reopen a terminal request.
+#if defined(PBL_MICROPHONE)
+      if (s_partial_response && s_response_transfer.next_index) {
+        prv_rewind_request(true);
+        s_partial_response = false;
+      }
+#endif
       llm_response_transfer_reset(&s_response_transfer);
       prv_set_status("Receiving");
   #if defined(PBL_MICROPHONE)
-      if (s_request_active) {
+      if (s_request_active && !s_partial_response) {
         prv_set_progress("Receiving");
         prv_set_progress_detail("response chunks");
       } else {
@@ -3308,6 +3466,8 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
   #endif
     }
 
+    if (dict_find(iter, MESSAGE_KEY_PerformanceDiagnostics)) { s_diagnostics = true; }
+    s_batch_progress = true;
     Tuple *progress_reset_t = dict_find(iter, MESSAGE_KEY_ProgressReset);
     if (progress_reset_t) {
       APP_LOG(APP_LOG_LEVEL_DEBUG, "progress reset");
@@ -3362,6 +3522,13 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
       prv_set_progress_output_context(progress_output_context_t->value->cstring);
     }
 
+    s_batch_progress = false;
+    if (progress_reset_t || progress_append_t || progress_t || progress_detail_t || progress_history_t) {
+      prv_update_progress_text();
+    }
+    if (progress_reset_t || progress_input_context_t || progress_output_context_t) {
+      prv_update_progress_context_layers();
+    }
     Tuple *chunk_t = dict_find(iter, MESSAGE_KEY_ResponseChunk);
     if (chunk_t) {
       Tuple *chunk_index_t = dict_find(iter, MESSAGE_KEY_ResponseChunkIndex);
@@ -3390,7 +3557,7 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
       Tuple *retry_available_t = dict_find(iter, MESSAGE_KEY_RetryAvailable);
       bool retry_available = retry_available_t &&
           prv_int_from_tuple(retry_available_t, 0) != 0;
-      APP_LOG(APP_LOG_LEVEL_ERROR, "response error: %s", error_t->value->cstring);
+      APP_LOG(APP_LOG_LEVEL_ERROR, "response error");
       s_request_active = false;
       s_retry_available = retry_available;
       s_request_started_at = 0;
@@ -3400,7 +3567,7 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
       prv_rewind_request(true);
       prv_append_error_block(error_t->value->cstring, retry_available);
   #else
-      APP_LOG(APP_LOG_LEVEL_ERROR, "response error: %s", error_t->value->cstring);
+      APP_LOG(APP_LOG_LEVEL_ERROR, "response error");
       prv_set_status("Error");
       prv_set_response("Error:\n");
       prv_append_response(error_t->value->cstring);
@@ -3423,8 +3590,9 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
         prv_set_response("No response text.");
       } else {
         prv_flush_scroll_text_update();
-        prv_scroll_to_latest_prompt(false);
+        if (!s_partial_response) { prv_scroll_to_latest_prompt(false); }
       }
+      if (s_diagnostics) { APP_LOG(APP_LOG_LEVEL_INFO, "response measurements=%lu", (unsigned long)s_measure_count); }
       prv_buzz_response_done();
       speaker_feedback_play_response_done();
     }
@@ -3488,6 +3656,7 @@ static void prv_outbox_failed_handler(DictionaryIterator *iter, AppMessageResult
     return;
   }
 #if defined(PBL_MICROPHONE)
+  if (iter && dict_find(iter, MESSAGE_KEY_PastTransferId)) { prv_end_past_transfer(); }
   if (iter && dict_find(iter, MESSAGE_KEY_PastChatsRequest)) {
     prv_set_past_chats_status("Phone failed", false);
     return;
@@ -3627,6 +3796,9 @@ static void prv_window_load(Window *window) {
 }
 
 static void prv_window_unload(Window *window) {
+#if defined(PBL_MICROPHONE)
+  prv_end_past_transfer();
+#endif
   prv_approval_end_request();
   speaker_feedback_stop();
 #if defined(PBL_MICROPHONE)

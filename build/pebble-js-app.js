@@ -301,10 +301,15 @@
 	    try {
 	      configurationSettings.MemoriesJson = JSON.stringify(memoryStore.listMemories(memoryStore.MAX_MEMORIES));
 	    } catch (error) {
-	      settings.logDebug('memory listing failed: ' + String(error && error.message || error));
+	      settings.logDebug('memory listing failed');
 	    }
 	  }
-	  clay.setSettings(configurationSettings);
+	  try {
+	    clay.setSettings(configurationSettings);
+	  } catch (error) {
+	    watch.sendMessage({ SettingsError: 'Could not open settings. Check phone storage.' });
+	    return;
+	  }
 	  setDiscoveredModels(modelDiscovery.getCached(currentSettings));
 	  setPluginSourceCatalogue();
 	  setPluginActionCatalogue();
@@ -339,11 +344,13 @@
 	    return;
 	  }
 	
-	  settings.logDebug('configuration saved');
 	  try {
 	    savedSettings = clay.getSettings(e.response, false);
 	  } catch (error) {
-	    settings.logDebug('configuration response invalid: ' + String(error && error.message || error));
+	    settings.logDebug('configuration response failed');
+	    if (error && /quota|storage/i.test(String(error.name) + ' ' + String(error.message))) {
+	      watch.sendMessage({ SettingsError: 'Settings not saved. Check phone storage.' });
+	    }
 	    return;
 	  }
 	  settingsAction = savedSettings.ConfigAction;
@@ -366,21 +373,27 @@
 	        }
 	      }
 	    } catch (error) {
-	      settings.logDebug('memory replacement failed: ' + String(error && error.message || error));
+	      settings.logDebug('memory replacement failed');
 	    }
 	    delete savedSettings.MemoriesJson;
 	  }
 	  normalizedSettings = settings.extend(settings.DEFAULT_SETTINGS, savedSettings);
 	  if (settingsAction === 'delete_saved_chats') {
 	    settings.logDebug('delete all saved chats from settings');
-	    model.deleteAllSavedChats();
+	    if (model.deleteAllSavedChats() === false) {
+	      watch.sendMessage({ SettingsError: 'Could not delete saved chats.' });
+	    }
 	  } else if (settingsAction === 'reload_models') {
 	    settings.logDebug('refreshing model list after configuration save');
 	  } else if (settingsAction) {
 	    settings.logDebug('ignored unknown configuration action');
 	    settingsAction = '';
 	  }
-	  settings.saveSettings(normalizedSettings);
+	  if (settings.saveSettings(normalizedSettings) === false) {
+	    watch.sendMessage({ SettingsError: 'Settings not saved. Check phone storage.' });
+	    return;
+	  }
+	  settings.logDebug('configuration saved');
 	  watch.syncWatchSettings(normalizedSettings);
 	  tools.warmMcpTools(normalizedSettings);
 	  if (settingsAction === 'reload_models') {
@@ -421,6 +434,13 @@
 	    model.resetChatHistory();
 	  }
 	
+	  if (dict.PastTransferCancel) {
+	    watch.cancelPastTransfer(dict.PastTransferCancel);
+	    return;
+	  }
+	  if (dict.PastTransferId && (dict.PastChatsRequest || dict.PastChatLoad || dict.PastChatDelete)) {
+	    watch.beginPastTransfer(dict.PastTransferId);
+	  }
 	  if (dict.PastChatsRequest) {
 	    var listSettings = settings.loadSettings();
 	    settings.logDebug('appmessage past chats request preserve=' + (listSettings.PreserveChats ? '1' : '0'));
@@ -436,7 +456,6 @@
 	    var loadSettings = settings.loadSettings();
 	    var chat = null;
 	
-	    settings.logDebug('appmessage past chat load id=' + dict.PastChatLoad);
 	    if (!loadSettings.PreserveChats) {
 	      watch.sendPastChatsError('Enable Preserve Chats in settings.');
 	      return;
@@ -452,8 +471,10 @@
 	  }
 	
 	  if (dict.PastChatDelete) {
-	    settings.logDebug('appmessage past chat delete id=' + dict.PastChatDelete);
-	    model.deleteSavedChat(dict.PastChatDelete);
+	    if (model.deleteSavedChat(dict.PastChatDelete) === false) {
+	      watch.sendPastChatsError('Could not delete saved chat.');
+	      return;
+	    }
 	    watch.sendPastChatDeleted(dict.PastChatDelete);
 	    watch.sendPastChats(model.listSavedChats());
 	    return;
@@ -520,7 +541,7 @@
 /* 5 */
 /***/ (function(module, exports) {
 
-	module.exports = {"ApiKey":10011,"ApiMode":10021,"ApprovalCancel":10076,"ApprovalDecision":10075,"ApprovalDetail":10074,"ApprovalId":10072,"ApprovalRequest":10071,"ApprovalTitle":10073,"BackgroundColor":10049,"BoldTextColor":10051,"BuzzStrength":10026,"ChatReset":10031,"ConfigAction":10033,"Endpoint":10010,"FontSize":10024,"GeolocationToolEnabled":10018,"HealthAverageScope":10059,"HealthEndUnix":10057,"HealthQueryMask":10058,"HealthSessionOffset":10060,"HealthStartUnix":10056,"HealthSummaryError":10055,"HealthSummaryJson":10054,"HealthSummaryRequest":10053,"HealthToolEnabled":10052,"MaxOutputTokens":10022,"MaxToolCalls":10020,"McpDiscoveryTimeoutMs":10078,"McpServersJson":10025,"MemoriesJson":10064,"Model":10012,"PastChatDelete":10041,"PastChatDeleted":10042,"PastChatLoad":10040,"PastChatTextChunk":10044,"PastChatTextDone":10045,"PastChatTextReset":10043,"PastChatsDone":10038,"PastChatsError":10039,"PastChatsItemId":10036,"PastChatsItemTitle":10037,"PastChatsRequest":10034,"PastChatsReset":10035,"PebbleMemoryToolEnabled":10063,"PluginActionsJson":10070,"PluginSourcesJson":10069,"PreserveChats":10032,"ProgressAppend":10009,"ProgressDetail":10027,"ProgressHistory":10028,"ProgressInputContextSize":10029,"ProgressOutputContextSize":10030,"ProgressReset":10008,"ProgressText":10007,"PromptBackgroundColor":10050,"ReasoningEffort":10023,"RequestCancel":10066,"RequestId":10000,"RequestRetry":10067,"RequestText":10001,"RequestTimeoutMs":10062,"ResponseChunk":10002,"ResponseChunkIndex":10003,"ResponseDone":10004,"ResponseError":10005,"ResponseReset":10006,"RetryAvailable":10068,"ScrollLines":10047,"ShowInputContextSize":10015,"ShowOutputContextSize":10016,"ShowThinking":10014,"SleepToolEnabled":10077,"SpeakerFeedbackEnabled":10065,"StartDictationQuickLaunch":10046,"SystemPrompt":10013,"TextColor":10048,"TimelineToolEnabled":10019,"TouchScrollEnabled":10061,"WebSearchEnabled":10017}
+	module.exports = {"ApiKey":10011,"ApiMode":10021,"ApprovalCancel":10076,"ApprovalDecision":10075,"ApprovalDetail":10074,"ApprovalId":10072,"ApprovalRequest":10071,"ApprovalTitle":10073,"BackgroundColor":10049,"BoldTextColor":10051,"BuzzStrength":10026,"ChatReset":10031,"ConfigAction":10033,"Endpoint":10010,"FontSize":10024,"GeolocationToolEnabled":10018,"HealthAverageScope":10059,"HealthEndUnix":10057,"HealthQueryMask":10058,"HealthSessionOffset":10060,"HealthStartUnix":10056,"HealthSummaryError":10055,"HealthSummaryJson":10054,"HealthSummaryRequest":10053,"HealthToolEnabled":10052,"MaxOutputTokens":10022,"MaxToolCalls":10020,"McpDiscoveryTimeoutMs":10078,"McpServersJson":10025,"MemoriesJson":10064,"Model":10012,"PastChatDelete":10041,"PastChatDeleted":10042,"PastChatLoad":10040,"PastChatRows":10082,"PastChatTextChunk":10044,"PastChatTextDone":10045,"PastChatTextReset":10043,"PastChatsDone":10038,"PastChatsError":10039,"PastChatsItemId":10036,"PastChatsItemTitle":10037,"PastChatsRequest":10034,"PastChatsReset":10035,"PastPacketIndex":10081,"PastTransferCancel":10080,"PastTransferId":10079,"PebbleMemoryToolEnabled":10063,"PerformanceDiagnostics":10085,"PluginActionsJson":10070,"PluginSourcesJson":10069,"PreserveChats":10032,"ProgressAppend":10009,"ProgressDetail":10027,"ProgressHistory":10028,"ProgressInputContextSize":10029,"ProgressOutputContextSize":10030,"ProgressReset":10008,"ProgressText":10007,"PromptBackgroundColor":10050,"ReasoningEffort":10023,"RequestCancel":10066,"RequestId":10000,"RequestRetry":10067,"RequestText":10001,"RequestTimeoutMs":10062,"ResponseChunk":10002,"ResponseChunkIndex":10003,"ResponseDone":10004,"ResponseError":10005,"ResponseReset":10006,"RetryAvailable":10068,"ScrollLines":10047,"SettingsError":10083,"ShowInputContextSize":10015,"ShowOutputContextSize":10016,"ShowThinking":10014,"SleepToolEnabled":10077,"SpeakerFeedbackEnabled":10065,"StartDictationQuickLaunch":10046,"StreamResponses":10084,"SystemPrompt":10013,"TextColor":10048,"TimelineToolEnabled":10019,"TouchScrollEnabled":10061,"WebSearchEnabled":10017}
 
 /***/ }),
 /* 6 */
@@ -665,11 +686,25 @@
 	        "type": "input",
 	        "messageKey": "SystemPrompt",
 	        "label": "System Prompt <button type=\"button\" aria-label=\"System prompt help\" title=\"System prompt help\" onclick=\"event.preventDefault(); event.stopPropagation(); alert('Use $DATETIME to insert the phone current date and time. Watch display currently supports bold Markdown only; italics and strikethrough are not rendered.'); return false;\" style=\"appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;vertical-align:middle;width:20px;min-width:20px;max-width:20px;height:20px;min-height:20px;max-height:20px;margin:0 0 2px 6px;border:1px solid #6b7788;border-radius:999px;background:linear-gradient(#ffffff,#e8edf4);color:#263241;font-size:12px;font-weight:700;line-height:20px;text-align:center;padding:0;box-shadow:0 1px 2px rgba(15,23,42,.18);\">?</button>",
-	        "defaultValue": "The current date-time is $DATETIME. You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists.",
+	        "defaultValue": "You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists. The current date-time is $DATETIME.",
 	        "description": "Use $DATETIME to insert the phone current date and time. Watch display supports bold Markdown only.",
 	        "attributes": {
 	          "placeholder": "System prompt, e.g. Today is $DATETIME."
 	        }
+	      },
+	      {
+	        "type": "toggle",
+	        "messageKey": "StreamResponses",
+	        "label": "Stream Responses (experimental)",
+	        "description": "Show plain text early for tool-free Responses requests with Show Thinking off. Requires incremental phone networking. An incomplete stream may require another model request.",
+	        "defaultValue": false
+	      },
+	      {
+	        "type": "toggle",
+	        "messageKey": "PerformanceDiagnostics",
+	        "label": "Performance Diagnostics",
+	        "description": "Log timing, cache use and message counts without prompt or response text.",
+	        "defaultValue": false
 	      },
 	      {
 	        "type": "toggle",
@@ -2603,7 +2638,7 @@
 	    }
 	
 	    function emptyServer() {
-	      return { enabled: false, label: '', url: '', description: '', allowedTools: '', maxToolCalls: '', authorization: '', headers: [] };
+	      return { enabled: false, label: '', url: '', description: '', allowedTools: '', readOnlyTools: '', maxToolCalls: '', authorization: '', headers: [] };
 	    }
 	
 	    function normalizeHeaders(value) {
@@ -2733,6 +2768,7 @@
 	          url: trim(server.url),
 	          description: trim(server.description),
 	          allowedTools: trim(server.allowedTools),
+	          readOnlyTools: trim(server.readOnlyTools),
 	          maxToolCalls: trim(server.maxToolCalls),
 	          authorization: trim(server.authorization),
 	          headers: normalizeHeaders(server.headers)
@@ -2758,6 +2794,7 @@
 	          url: trim(cards[i].querySelector('[data-mcp-field="url"]').value),
 	          description: trim(cards[i].querySelector('[data-mcp-field="description"]').value),
 	          allowedTools: trim(cards[i].querySelector('[data-mcp-field="allowedTools"]').value),
+	          readOnlyTools: trim(cards[i].querySelector('[data-mcp-field="readOnlyTools"]').value),
 	          maxToolCalls: trim(cards[i].querySelector('[data-mcp-field="maxToolCalls"]').value),
 	          authorization: trim(cards[i].querySelector('[data-mcp-field="authorization"]').value),
 	          headers: collectHeaders(cards[i])
@@ -2782,6 +2819,8 @@
 	          '<label><span class="mcp-label">URL</span><input type="url" data-mcp-field="url" placeholder="https://example.com/mcp" value="' + escapeHtml(server.url) + '" /></label>' +
 	          '<label><span class="mcp-label">Description</span><input type="text" data-mcp-field="description" placeholder="What this server helps with" value="' + escapeHtml(server.description) + '" /></label>' +
 	          '<label><span class="mcp-label">Allowed Tools</span><input type="text" data-mcp-field="allowedTools" placeholder="ask_question,read_wiki_structure" value="' + escapeHtml(server.allowedTools) + '" /></label>' +
+	          '<label><span class="mcp-label">Independent Read-Only Tools</span><input type="text" data-mcp-field="readOnlyTools" placeholder="lookup,search" value="' + escapeHtml(server.readOnlyTools) + '" /></label>' +
+	          '<p>Only list trusted tools that can run in parallel without changing data. Leave blank for serial calls.</p>' +
 	          '<label><span class="mcp-label">Max Tool Calls</span><input type="number" data-mcp-field="maxToolCalls" min="0" step="1" placeholder="Global only" value="' + escapeHtml(server.maxToolCalls) + '" /></label>' +
 	          '<label><span class="mcp-label">Auth Token</span><input type="password" data-mcp-field="authorization" placeholder="Optional OAuth token" value="' + escapeHtml(server.authorization) + '" /></label>' +
 	          '<div class="mcp-header-list" data-mcp-header-list>' + renderHeaders(server.headers) + '</div>' +
@@ -3602,7 +3641,9 @@
 	  Model: 'gpt-4.1-mini',
 	  RequestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
 	  McpDiscoveryTimeoutMs: DEFAULT_MCP_DISCOVERY_TIMEOUT_MS,
-	  SystemPrompt: 'The current date-time is $DATETIME. You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists.',
+	  SystemPrompt: 'You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists. The current date-time is $DATETIME.',
+	  PerformanceDiagnostics: false,
+	  StreamResponses: false,
 	  ShowThinking: false,
 	  ShowInputContextSize: false,
 	  ShowOutputContextSize: false,
@@ -3632,8 +3673,10 @@
 	  PluginActionsJson: '[]'
 	};
 	
+	var diagnostics = false;
+	
 	function logDebug(message) {
-	  console.log('[llm_thing] ' + message);
+	  if (diagnostics) { console.log('[llm_thing] ' + message); }
 	}
 	
 	function clampNumber(value, min, max, fallback) {
@@ -3697,6 +3740,8 @@
 	    }
 	  }
 	
+	  result.PerformanceDiagnostics = result.PerformanceDiagnostics === true || result.PerformanceDiagnostics === 1 || result.PerformanceDiagnostics === '1';
+	  result.StreamResponses = result.StreamResponses === true || result.StreamResponses === 1 || result.StreamResponses === '1';
 	  result.ShowThinking = result.ShowThinking === true || result.ShowThinking === 1 || result.ShowThinking === '1';
 	  result.ShowInputContextSize = result.ShowInputContextSize === true || result.ShowInputContextSize === 1 || result.ShowInputContextSize === '1';
 	  result.ShowOutputContextSize = result.ShowOutputContextSize === true || result.ShowOutputContextSize === 1 || result.ShowOutputContextSize === '1';
@@ -3728,15 +3773,25 @@
 	}
 	
 	function loadSettings() {
+	  var settings;
 	  try {
-	    return extend(DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+	    settings = extend(DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 	  } catch (e) {
-	    return extend(DEFAULT_SETTINGS, null);
+	    settings = extend(DEFAULT_SETTINGS, null);
 	  }
+	  diagnostics = settings.PerformanceDiagnostics;
+	  return settings;
 	}
 	
 	function saveSettings(settings) {
-	  localStorage.setItem(SETTINGS_KEY, JSON.stringify(extend(DEFAULT_SETTINGS, settings)));
+	  try {
+	    var normalized = extend(DEFAULT_SETTINGS, settings);
+	    localStorage.setItem(SETTINGS_KEY, JSON.stringify(normalized));
+	    diagnostics = normalized.PerformanceDiagnostics;
+	    return true;
+	  } catch (e) {
+	    return false;
+	  }
 	}
 	
 	function trim(value) {
@@ -3773,7 +3828,7 @@
 	    return value;
 	  }
 	
-	  return value.substring(0, maxLength - 3) + '...';
+	  return value.substring(0, maxLength - 3).replace(/[\ud800-\udbff]$/, '') + '...';
 	}
 	
 	function collectTextFromContent(content) {
@@ -3870,6 +3925,8 @@
 	
 	var s_health_info_request_id = 1;
 	var s_send_queue = [];
+	var s_stream = null;
+	var s_metrics = null;
 	var s_in_flight_send = null;
 	var s_last_watch_settings = null;
 	var s_pending_watch_settings = null;
@@ -3941,6 +3998,7 @@
 	}
 	
 	function canSendItem(item) {
+	  if (item && item.dict.PastTransferId && item.dict.PastTransferId !== pastTransfer) { return false; }
 	  if (isApprovalCancel(item)) { return true; }
 	  if (item && item.approvalRequest && !isApprovalRequestActive(item)) { return false; }
 	  return !!item && isCurrentMessage(item.dict);
@@ -4005,10 +4063,14 @@
 	  };
 	}
 	
+	function boundedText(text, bytes) {
+	  return nextUtf8Chunk(String(text || '').replace(/\x00/g, ''), 0, bytes).text.replace(/[\ud800-\udbff]$/, '');
+	}
+	
 	function sendUtf8ChunkSequence(spec) {
 	  var value = String(spec.text || '');
-	  var offset = 0;
-	  var chunkIndex = 0;
+	  var offset = spec.offset || 0;
+	  var chunkIndex = spec.chunkIndex || 0;
 	
 	  function stepFailed(error) {
 	    if (spec.onFailure) {
@@ -4047,7 +4109,7 @@
 	    }, stepFailed);
 	  }
 	
-	  sendMessage(spec.resetDict(), sendNext, stepFailed);
+	  if (chunkIndex) { sendNext(); } else { sendMessage(spec.resetDict(), sendNext, stepFailed); }
 	}
 	
 	function abortXhrsForKey(key) {
@@ -4155,6 +4217,9 @@
 	function beginRequestLifecycle(requestId) {
 	  var key;
 	
+	  s_stream = null;
+	  s_metrics = null;
+	  if (pastTransfer) { beginPastTransfer(null); }
 	  clearActionApprovalsForRequest(requestId, true);
 	  s_latest_request_id = requestId;
 	  for (key in s_active_xhrs) {
@@ -4171,7 +4236,17 @@
 	  processSendQueue();
 	}
 	
+	function startMetrics(id) {
+	  s_metrics = { id: id, start: Date.now(), messages: 0, depth: 0 };
+	}
+	
 	function finishRequestLifecycle(requestId) {
+	  if (s_metrics && s_metrics.id === requestId) {
+	    common.logDebug('performance totalMs=' + (Date.now() - s_metrics.start) +
+	      ' firstChunkAckMs=' + (s_metrics.first || 0) + ' messages=' + s_metrics.messages +
+	      ' queuePeak=' + s_metrics.depth + ' transferMs=' + (s_metrics.transfer ? Date.now() - s_metrics.transfer : 0));
+	    s_metrics = null;
+	  }
 	  clearActionApprovalsForRequest(requestId, false);
 	  abortPluginActionHandlesForRequest(requestId);
 	  delete s_active_xhrs[requestKey(requestId)];
@@ -4186,6 +4261,8 @@
 	
 	  key = requestKey(requestId);
 	  clearActionApprovalsForRequest(requestId, false);
+	  s_stream = null;
+	  s_metrics = null;
 	  s_latest_request_id = null;
 	  abortXhrsForKey(key);
 	  cancelHealthInfoForRequest(requestId);
@@ -4240,12 +4317,20 @@
 	    processSendQueue();
 	    return;
 	  }
+	  if (item.snapshot && (!s_progress.active || s_send_queue.some(function(next) {
+	    if (!next.snapshot || next.dict.RequestId !== item.dict.RequestId) { return false; }
+	    if (item.dict.ProgressReset) { next.dict.ProgressReset = 1; }
+	    return true;
+	  }))) {
+	    processSendQueue();
+	    return;
+	  }
 	  if (item.attempts < MAX_SEND_ATTEMPTS && canSendItem(item)) {
 	    item.attempts += 1;
 	    if (item.approvalRequest || item.approvalCancel) {
 	      common.logDebug('action approval AppMessage retry=' + item.attempts + ' stage=transport');
 	    } else {
-	      common.logDebug('sendAppMessage retry=' + item.attempts + ' error=' + JSON.stringify(error));
+	      common.logDebug('sendAppMessage retry=' + item.attempts);
 	    }
 	    s_send_queue.unshift(item);
 	    item.retryTimer = setTimeout(function() {
@@ -4257,7 +4342,7 @@
 	  if (item.approvalRequest || item.approvalCancel) {
 	    common.logDebug('action approval AppMessage failed attempts=' + item.attempts + ' stage=transport');
 	  } else {
-	    common.logDebug('sendAppMessage failed attempts=' + item.attempts + ': ' + JSON.stringify(error));
+	    common.logDebug('sendAppMessage failed attempts=' + item.attempts);
 	  }
 	  failSendItem(item, error || { error: 'AppMessage failed' });
 	  processSendQueue();
@@ -4283,6 +4368,11 @@
 	    item = s_send_queue.shift();
 	  }
 	
+	  if (s_metrics && s_metrics.id === item.dict.RequestId) {
+	    s_metrics.messages++;
+	    s_metrics.depth = Math.max(s_metrics.depth, s_send_queue.length + 1);
+	    if (item.dict.ResponseReset && !s_metrics.transfer) { s_metrics.transfer = Date.now(); }
+	  }
 	  s_in_flight_send = item;
 	  try { Pebble.sendAppMessage(item.dict, function() {
 	    if (s_in_flight_send !== item) {
@@ -4293,6 +4383,9 @@
 	      if (!canSendItem(item)) {
 	        failSendItem(item, { error: 'Request canceled' });
 	      } else {
+	        if (s_metrics && item.dict.RequestId === s_metrics.id && item.dict.ResponseChunk && !s_metrics.first) {
+	          s_metrics.first = Date.now() - s_metrics.start;
+	        }
 	        succeedSendItem(item);
 	      }
 	    }
@@ -4307,6 +4400,14 @@
 	  }
 	}
 	
+	function discardQueued(predicate) {
+	  s_send_queue = s_send_queue.filter(function(item) {
+	    if (!predicate(item.dict, item)) { return true; }
+	    if (item.retryTimer != null) { clearTimeout(item.retryTimer); }
+	    return false;
+	  });
+	}
+	
 	function sendMessage(dict, onSuccess, onFailure, sendOptions) {
 	  sendOptions = sendOptions || {};
 	  if (!isCurrentMessage(dict) && sendOptions.approvalCancel !== true) {
@@ -4317,8 +4418,20 @@
 	    return false;
 	  }
 	
-	  s_send_queue.push({
+	  if (sendOptions.snapshot) {
+	    discardQueued(function(old, item) {
+	      if (!item.snapshot || old.RequestId !== dict.RequestId) { return false; }
+	      if (old.ProgressReset) { dict.ProgressReset = 1; }
+	      return true;
+	    });
+	  }
+	  var urgent = sendOptions.approvalRequest || sendOptions.approvalCancel || dict.ResponseReset ||
+	    dict.ResponseChunk !== undefined || dict.ResponseDone || dict.ResponseError;
+	  var position = s_send_queue.length;
+	  while (urgent && position && s_send_queue[position - 1].snapshot) { position -= 1; }
+	  s_send_queue.splice(position, 0, {
 	    dict: dict,
+	    snapshot: sendOptions.snapshot === true,
 	    onSuccess: onSuccess,
 	    onFailure: onFailure,
 	    attempts: 1,
@@ -4669,6 +4782,44 @@
 	  sendMessage({ ResponseReset: 1, RequestId: requestId }, onSuccess, onFailure);
 	}
 	
+	// Keep one preview chunk outstanding. The final formatted answer is authoritative:
+	// continue from its acknowledged prefix or restart if formatting changed.
+	function previewResponse(requestId, settings, text) {
+	  if (!isCurrentRequest(requestId)) { return; }
+	  if (!s_stream) {
+	    progressStop(requestId);
+	    s_stream = { id: requestId, sent: '', index: 0, busy: true };
+	    sendReset(requestId, ready, failed);
+	  } else if (!s_stream.busy && !s_stream.failed) {
+	    ready();
+	  }
+	
+	  function failed() {
+	    if (!s_stream || s_stream.id !== requestId) { return; }
+	    s_stream.failed = true;
+	    s_stream.busy = false;
+	    if (s_stream.finish) { s_stream.finish(); }
+	  }
+	
+	  function ready() {
+	    var stream = s_stream;
+	    if (!stream || stream.id !== requestId || !isCurrentRequest(requestId)) { return; }
+	    stream.busy = false;
+	    if (stream.finish) { stream.finish(); return; }
+	    var value = formatResponseForWatch(text, maxResponseCharsForFontSize(settings)).text;
+	    if (value.indexOf(stream.sent) !== 0) { return; }
+	    var chunk = nextUtf8Chunk(value, stream.sent.length, CHUNK_SIZE).text;
+	    if (!chunk) { return; }
+	    stream.busy = true;
+	    sendMessage({ RequestId: requestId, ResponseChunkIndex: stream.index, ResponseChunk: chunk }, function() {
+	      stream.sent += chunk;
+	      stream.index++;
+	      stream.busy = false;
+	      if (stream.finish) { stream.finish(); }
+	    }, failed);
+	  }
+	}
+	
 	function sendWatchText(requestId, text, includeDone, onDone, onTransferFailure) {
 	  var completed = false;
 	  var value = String(text || '');
@@ -4705,7 +4856,16 @@
 	    });
 	  }
 	
+	  var stream = s_stream && s_stream.id === requestId ? s_stream : null;
+	  if (stream && stream.busy) {
+	    stream.finish = function() { sendWatchText(requestId, text, includeDone, onDone, onTransferFailure); };
+	    return;
+	  }
+	  if (stream) { s_stream = null; }
+	  if (stream && (stream.failed || value.indexOf(stream.sent) !== 0)) { stream = null; }
 	  sendUtf8ChunkSequence({
+	    offset: stream ? stream.sent.length : 0,
+	    chunkIndex: stream ? stream.index : 0,
 	    text: value,
 	    resetDict: function() {
 	      return { ResponseReset: 1, RequestId: requestId };
@@ -4728,39 +4888,69 @@
 	  });
 	}
 	
+	var pastTransfer = null;
+	
+	function beginPastTransfer(id) {
+	  pastTransfer = id || null;
+	  discardQueued(function(dict) { return !!dict.PastTransferId; });
+	  processSendQueue();
+	}
+	
+	function cancelPastTransfer(id) {
+	  if (id === pastTransfer) { beginPastTransfer(null); }
+	}
+	
+	function pastPacket(id, index, dict) {
+	  if (id) {
+	    dict.PastTransferId = id;
+	    dict.PastPacketIndex = index;
+	  }
+	  return dict;
+	}
+	
 	function sendPastChats(chats, onDone) {
+	  var id = pastTransfer;
+	  var index = 0;
 	  var i = 0;
-	
 	  chats = chats || [];
-	  sendMessage({ PastChatsReset: 1 }, function sendNext() {
+	  function failed() {
+	    if (id === pastTransfer) { sendPastChatsError('List transfer failed. Reopen past chats.'); }
+	  }
+	  function next() {
+	    var rows = [];
 	    var chat;
-	
+	    if (id !== pastTransfer) { return; }
 	    if (i >= chats.length) {
-	      sendMessage({ PastChatsDone: chats.length }, onDone);
+	      sendMessage(pastPacket(id, index, { PastChatsDone: chats.length }), onDone, failed);
 	      return;
 	    }
-	
-	    chat = chats[i] || {};
-	    sendMessage({
-	      PastChatsItemId: common.truncate(chat.id || '', 48),
-	      PastChatsItemTitle: common.truncate(chat.title || 'Untitled chat', 80)
-	    }, function() {
-	      i += 1;
-	      sendNext();
-	    });
-	  });
+	    if (!id) {
+	      chat = chats[i++];
+	      sendMessage({ PastChatsItemId: boundedText(chat.id, 48),
+	        PastChatsItemTitle: boundedText(chat.title || 'Untitled chat', 80) }, next, failed);
+	      return;
+	    }
+	    // Six rows of at most 130 bytes leave room for dictionary overhead.
+	    while (i < chats.length && rows.length < 6) {
+	      chat = chats[i++];
+	      if (!chat.id || /[\x00\t\r\n]/.test(chat.id) || boundedText(chat.id, 48) !== chat.id) { failed(); return; }
+	      rows.push(chat.id + '\t' + boundedText(sanitizeProgressLine(chat.title) || 'Untitled chat', 80));
+	    }
+	    sendMessage(pastPacket(id, index++, { PastChatRows: rows.join('\n') }), next, failed);
+	  }
+	  sendMessage(pastPacket(id, index++, { PastChatsReset: 1 }), next, failed);
 	}
 	
 	function sendPastChatsError(message) {
-	  sendMessage({ PastChatsError: common.truncate(message || 'Saved chats unavailable', CHUNK_SIZE) });
+	  sendMessage(pastPacket(pastTransfer, 0, { PastChatsError: boundedText(message || 'Saved chats unavailable', 95) }));
 	}
 	
 	function sendPastChatDeleted(chatId) {
-	  sendMessage({ PastChatDeleted: common.truncate(chatId || '', 48) });
+	  sendMessage(pastPacket(pastTransfer, 0, { PastChatDeleted: boundedText(chatId, 48) }));
 	}
 	
 	function stripWatchMarkers(text) {
-	  return String(text || '').replace(/[\u0001-\u0006]/g, '');
+	  return String(text || '').replace(/[\u0000-\u0006]/g, '');
 	}
 	
 	function maxResponseCharsForFontSize(settings) {
@@ -4832,6 +5022,7 @@
 	function createBoundedOutput(limit) {
 	  var text = '';
 	  var truncated = false;
+	  var bytes = 0;
 	  var styles = { bold: false, prompt: false, small: false };
 	
 	  limit = Math.min(limit, MAX_RESPONSE_CHARS);
@@ -4840,7 +5031,10 @@
 	    if (truncated) {
 	      return false;
 	    }
-	    if (text.length + value.length > limit) {
+	    // Leave space for the watch prompt, style closers and truncation notice.
+	    // append receives exactly one Unicode scalar or a single style marker.
+	    bytes += value.length === 2 ? 4 : utf8BytesForCodePoint(value.charCodeAt(0));
+	    if (bytes > 7500 || text.length + value.length > limit) {
 	      truncated = true;
 	      return false;
 	    }
@@ -5025,16 +5219,21 @@
 	}
 	
 	function sendPastChatTranscript(chat, settings, onDone) {
+	  var id = pastTransfer;
+	  var index = 0;
 	  sendUtf8ChunkSequence({
 	    text: formatSavedChatTranscript(chat, settings).text,
 	    resetDict: function() {
-	      return { PastChatTextReset: 1 };
+	      return pastPacket(id, index++, { PastChatTextReset: 1 });
 	    },
 	    chunkDict: function(chunkText) {
-	      return { PastChatTextChunk: chunkText };
+	      return pastPacket(id, index++, { PastChatTextChunk: chunkText });
 	    },
 	    doneDict: function() {
-	      return { PastChatTextDone: 1 };
+	      return pastPacket(id, index++, { PastChatTextDone: 1 });
+	    },
+	    onFailure: function() {
+	      if (id === pastTransfer) { sendPastChatsError('Transcript transfer failed. Reopen past chats.'); }
 	    },
 	    onSuccess: onDone
 	  });
@@ -5074,7 +5273,7 @@
 	    suffix = groups[i].count > 1 ? ' ' + groups[i].count + 'x' : '';
 	    line = common.truncate(groups[i].label, 48 - suffix.length) + suffix;
 	    candidate = line + (text ? '\n' + text : '');
-	    if (candidate.length > 240) {
+	    if (candidate.length > 240 || nextUtf8Chunk(candidate, 0, 255).end < candidate.length) {
 	      break;
 	    }
 	    text = candidate;
@@ -5086,18 +5285,19 @@
 	function sendProgressState(requestId, current, detail, reset, onDone) {
 	  var dict = {
 	    RequestId: requestId,
-	    ProgressText: common.truncate(sanitizeProgressLine(current) || 'thinking', 80),
-	    ProgressDetail: common.truncate(detail || '', 160),
-	    ProgressHistory: formatProgressHistory(s_progress.toolHistory),
-	    ProgressInputContextSize: common.truncate(s_progress.inputContextSize || '', 24),
-	    ProgressOutputContextSize: common.truncate(s_progress.outputContextSize || '', 24)
+	    ProgressText: boundedText(sanitizeProgressLine(current) || 'thinking', 80),
+	    ProgressDetail: boundedText(detail || '', 160),
+	    ProgressHistory: boundedText(formatProgressHistory(s_progress.toolHistory), 255),
+	    ProgressInputContextSize: boundedText(s_progress.inputContextSize || '', 24),
+	    ProgressOutputContextSize: boundedText(s_progress.outputContextSize || '', 24)
 	  };
 	
+	  if (s_metrics && s_metrics.id === requestId) { dict.PerformanceDiagnostics = 1; }
 	  if (reset) {
 	    dict.ProgressReset = 1;
 	  }
 	
-	  sendMessage(dict, onDone);
+	  sendMessage(dict, onDone, null, { snapshot: true });
 	}
 	
 	function progressStart(requestId, current, detail) {
@@ -5285,6 +5485,7 @@
 	    return;
 	  }
 	
+	  discardQueued(function(dict, item) { return item.snapshot && dict.RequestId === requestId; });
 	  s_progress.active = false;
 	  s_progress.current = '';
 	  s_progress.detail = '';
@@ -5313,10 +5514,11 @@
 	  }
 	
 	  progressStop(requestId);
-	  common.logDebug('watch error request=' + requestId + ' message=' + String(message).substring(0, 160));
+	  if (s_stream && s_stream.id === requestId) { s_stream = null; }
+	  common.logDebug('watch error request=' + requestId);
 	  sendReset(requestId, function() {
 	    sendMessage({
-	      ResponseError: String(message).substring(0, CHUNK_SIZE),
+	      ResponseError: boundedText(message, CHUNK_SIZE),
 	      RetryAvailable: retryAvailable ? 1 : 0,
 	      RequestId: requestId
 	    }, function() {
@@ -5379,7 +5581,6 @@
 	    HealthSessionOffset: query.sessionOffset || 0
 	  };
 	
-	  common.logDebug('health info request token=' + healthRequestId + ' start=' + query.startUnix + ' end=' + query.endUnix + ' mask=' + query.queryMask + ' scope=' + (query.averageScope || 0) + ' offset=' + (query.sessionOffset || 0));
 	  sendMessage(dict, null, function(e) {
 	    var pending = clearPendingHealthInfo(key);
 	    if (pending && isCurrentRequest(pending.requestId)) {
@@ -5436,8 +5637,12 @@
 	  progressDone: progressDone,
 	  progressStop: progressStop,
 	  sendError: sendError,
+	  startMetrics: startMetrics,
+	  previewResponse: previewResponse,
 	  sendResponse: sendResponse,
 	  sendPreparedResponse: sendPreparedResponse,
+	  beginPastTransfer: beginPastTransfer,
+	  cancelPastTransfer: cancelPastTransfer,
 	  sendPastChats: sendPastChats,
 	  sendPastChatsError: sendPastChatsError,
 	  sendPastChatDeleted: sendPastChatDeleted,
@@ -5459,6 +5664,8 @@
 	var chatStore = __webpack_require__(28);
 	var endpointCache = __webpack_require__(29);
 	var opencodeSession = __webpack_require__(14);
+	var responseStream = __webpack_require__(30);
+	var streamBuffered = false;
 	
 	var CANDIDATE_PROTOCOL_ORDER = ['responses', 'chat', 'messages'];
 	var CANONICAL_SUFFIX_BY_PROTOCOL = {
@@ -5604,6 +5811,14 @@
 	}
 	
 	function buildSystemPrompt(settings, toolInstructions) {
+	  var standard = common.DEFAULT_SETTINGS.SystemPrompt;
+	  var clock = 'The current date-time is $DATETIME.';
+	  var instructions = standard.replace(clock, '').trim();
+	  if (settings.SystemPrompt === standard || settings.SystemPrompt === clock + ' ' + instructions) {
+	    return instructions + (toolInstructions || '') +
+	      (toolInstructions && toolInstructions.indexOf('\nCurrent phone date/time: ') >= 0 ? '' :
+	        '\n' + expandSystemPromptVariables(clock));
+	  }
 	  var prompt = expandSystemPromptVariables(settings.SystemPrompt);
 	  return prompt + (toolInstructions || '');
 	}
@@ -5949,6 +6164,8 @@
 	  saved = chatStore.saveChatHistory(s_active_chat_id, s_saved_chat_history);
 	  if (saved) {
 	    s_active_chat_id = saved.id;
+	  } else {
+	    watch.sendMessage({ SettingsError: 'Chat not saved. Check phone storage.' });
 	  }
 	}
 	
@@ -6358,11 +6575,12 @@
 	}
 	
 	function deleteAllSavedChats() {
+	  if (chatStore.deleteAllChats() === false) { return false; }
 	  invalidateConversationGeneration();
-	  chatStore.deleteAllChats();
 	  s_active_chat_id = null;
 	  s_saved_chat_history = [];
 	  opencodeSession.rotateConversationSessionId();
+	  return true;
 	}
 	
 	function normalizeToolParameters(parameters) {
@@ -6613,6 +6831,11 @@
 	    return 0;
 	  }
 	
+	  raw = common.trim(raw);
+	  if (!/^\d+$/.test(raw)) {
+	    var date = /^[A-Za-z]{3}/.test(raw) ? Date.parse(raw) : NaN;
+	    return isNaN(date) ? 0 : Math.min(common.MAX_RETRY_AFTER_MS, Math.max(0, date - Date.now()));
+	  }
 	  seconds = parseInt(raw, 10);
 	  if (isNaN(seconds) || seconds < 0) {
 	    return 0;
@@ -6631,6 +6854,7 @@
 	  var done = false;
 	  var reasoningSummarySkipped = false;
 	  var transientRetried = false;
+	  var streamRetried = false;
 	  var plan = buildEndpointPlan(settings);
 	  var completionContext = s_active_completion && s_active_completion.requestId === requestId ? s_active_completion : null;
 	
@@ -6674,9 +6898,32 @@
 	      requestOptions.skipReasoningSummary = true;
 	    }
 	    includeReasoningSummary = shouldRequestReasoningSummary(attemptSettings, requestOptions);
-	    body = JSON.stringify(buildBody(attemptSettings, conversation, requestOptions));
+	    var started = Date.now();
+	    var payload = buildBody(attemptSettings, conversation, requestOptions);
+	    var stream;
+	    var receivedProgress = false;
+	    if (settings.StreamResponses && options.allowStream && !settings.ShowThinking &&
+	        !streamBuffered && !streamRetried && candidate.protocol === 'responses' &&
+	        'onprogress' in request) {
+	      stream = responseStream.create(function(text) {
+	        watch.previewResponse(requestId, settings, stripThinking(text));
+	      });
+	      payload.stream = true;
+	      request.onprogress = function() {
+	        if (done || !isCurrentCompletion(completionContext) || request.status !== 200) { return; }
+	        try {
+	          if (request.responseText) {
+	            receivedProgress = true;
+	            stream.read(request.responseText, false);
+	          }
+	        } catch (e) {
+	          streamBuffered = true;
+	        }
+	      };
+	    }
+	    body = JSON.stringify(payload);
 	
-	    common.logDebug('llm request endpoint=' + attemptSettings.Endpoint + ' model=' + attemptSettings.Model + ' mode=' + endpointProtocol(attemptSettings) + ' nativeTools=' + (requestOptions.nativeTools ? '1' : '0') + ' tools=' + ((requestOptions.toolDefinitions && requestOptions.toolDefinitions.length) || 0) + ' reasoningSummary=' + (includeReasoningSummary ? '1' : '0') + ' messages=' + conversation.length + ' bytes=' + body.length + ' timeoutMs=' + attemptSettings.RequestTimeoutMs);
+	    common.logDebug('llm request mode=' + endpointProtocol(attemptSettings) + ' nativeTools=' + (requestOptions.nativeTools ? '1' : '0') + ' tools=' + ((requestOptions.toolDefinitions && requestOptions.toolDefinitions.length) || 0) + ' reasoningSummary=' + (includeReasoningSummary ? '1' : '0') + ' messages=' + conversation.length + ' bytes=' + body.length + ' timeoutMs=' + attemptSettings.RequestTimeoutMs);
 	
 	    request.open('POST', attemptSettings.Endpoint, true);
 	    request.setRequestHeader('Content-Type', 'application/json');
@@ -6701,6 +6948,14 @@
 	        return;
 	      }
 	
+	      if (stream) { request.onprogress = null; }
+	      if (settings.PerformanceDiagnostics) { common.logDebug('performance modelMs=' + (Date.now() - started)); }
+	      if (stream && (request.status === 400 || request.status === 422) &&
+	          /stream/i.test(request.responseText || '')) {
+	        streamRetried = true;
+	        attempt(candidateIndex, skipReasoningSummary);
+	        return;
+	      }
 	      common.logDebug('llm response status=' + request.status + ' bytes=' + String(request.responseText || '').length);
 	
 	      if (request.status < 200 || request.status >= 300) {
@@ -6734,12 +6989,27 @@
 	      }
 	
 	      try {
-	        json = JSON.parse(request.responseText);
+	        if (stream && !receivedProgress) { streamBuffered = true; }
+	        if (stream && !/^\s*\{/.test(request.responseText)) {
+	          json = stream.read(request.responseText + '\n\n', true);
+	          if (!json) { throw new Error('Incomplete response stream'); }
+	        } else {
+	          json = JSON.parse(request.responseText);
+	        }
 	      } catch (e) {
+	        if (stream) {
+	          streamRetried = true;
+	          attempt(candidateIndex, skipReasoningSummary);
+	          return;
+	        }
 	        finishOnce('Bad JSON response');
 	        return;
 	      }
 	
+	      if (settings.PerformanceDiagnostics && json && json.usage) {
+	        var details = json.usage.input_tokens_details || json.usage.prompt_tokens_details || {};
+	        common.logDebug('performance cachedTokens=' + (Number(details.cached_tokens) || 0));
+	      }
 	      if (plan.rotationActive) {
 	        endpointCache.remember(plan.originalEndpoint, attemptSettings.Model, cacheProtocolNameFromInternal(candidate.protocol));
 	      }
@@ -6748,6 +7018,7 @@
 	    };
 	
 	    request.onerror = function() {
+	      if (stream) { streamRetried = true; request.onprogress = null; }
 	      watch.untrackXhr(requestId, request);
 	      if (!isCurrentCompletion(completionContext)) {
 	        return;
@@ -6763,6 +7034,7 @@
 	    };
 	
 	    request.ontimeout = function() {
+	      if (stream) { streamRetried = true; request.onprogress = null; }
 	      watch.untrackXhr(requestId, request);
 	      if (!isCurrentCompletion(completionContext)) {
 	        return;
@@ -7999,6 +8271,7 @@
 	
 	function completeWithTools(requestId, settings, conversation, toolDefinitions, toolMap, mode, round, usedToolCalls, mcpToolCallCounts, thinkingTrace, remainingToolResultChars, callback) {
 	  var requestOptions = mode === 'native' ? { nativeTools: true, toolDefinitions: toolDefinitions } : {};
+	  requestOptions.allowStream = !toolDefinitions.length && !Object.keys(toolMap).length;
 	  var completionContext = s_active_completion && s_active_completion.requestId === requestId ? s_active_completion : null;
 	
 	  if (!isCurrentCompletion(completionContext)) {
@@ -8073,7 +8346,9 @@
 	    if (toolCalls.length) {
 	      completionContext.toolsStarted = true;
 	    }
+	    var toolStart = Date.now();
 	    tools.runToolCalls(requestId, toolCalls, toolMap, function(results) {
+	      if (settings.PerformanceDiagnostics) { common.logDebug('performance toolBatchMs=' + (Date.now() - toolStart)); }
 	      if (!isCurrentCompletion(completionContext)) {
 	        return;
 	      }
@@ -8127,11 +8402,12 @@
 	
 	function startCompletion(context, settings) {
 	  var requestId = context.requestId;
+	  if (settings.PerformanceDiagnostics) { watch.startMetrics(requestId); }
 	  var userText = context.userText;
 	  var conversation;
 	  var toolInstructions;
 	
-	  common.logDebug('request start id=' + requestId + ' textChars=' + String(userText || '').length + ' endpoint=' + settings.Endpoint + ' model=' + settings.Model + ' maxToolCalls=' + settings.MaxToolCalls + ' preserveChats=' + (settings.PreserveChats ? '1' : '0') + ' geoTool=' + settings.GeolocationToolEnabled + ' timelineTool=' + settings.TimelineToolEnabled + ' healthTool=' + settings.HealthToolEnabled + ' history=' + context.historyAtStart.length);
+	  common.logDebug('request start id=' + requestId + ' textChars=' + String(userText || '').length + ' maxToolCalls=' + settings.MaxToolCalls + ' preserveChats=' + (settings.PreserveChats ? '1' : '0') + ' geoTool=' + settings.GeolocationToolEnabled + ' timelineTool=' + settings.TimelineToolEnabled + ' healthTool=' + settings.HealthToolEnabled + ' history=' + context.historyAtStart.length);
 	  watch.progressStart(requestId, 'Working', '');
 	
 	  if (!settings.Endpoint) {
@@ -8159,7 +8435,9 @@
 	
 	  watch.progressSet(requestId, 'Finding tools', '');
 	  context.discoveryPending = true;
+	  var discoveryStart = Date.now();
 	  tools.discoverPhoneTools(settings, requestId, function(error, discoveredTools, toolMap, unavailableServers) {
+	    if (settings.PerformanceDiagnostics) { common.logDebug('performance discoveryMs=' + (Date.now() - discoveryStart)); }
 	    var mode;
 	    var unavailableDetail;
 	
@@ -8931,6 +9209,8 @@
 	        url: common.trim(server.url),
 	        description: common.trim(server.description),
 	        allowedTools: common.splitCsv(server.allowedTools),
+	        readOnlyTools: common.splitCsv(server.readOnlyTools),
+	        diagnostics: settings.PerformanceDiagnostics,
 	        maxToolCalls: maxToolCalls,
 	        authorization: common.trim(server.authorization),
 	        headers: normalizeMcpHeaders(server.headers),
@@ -10121,6 +10401,9 @@
 	  if (!isCurrentMcpWaiter(waiter)) {
 	    settleMcpWaiter(waiter, 'MCP discovery canceled', null, false);
 	    return;
+	  }
+	  if (server.diagnostics) {
+	    common.logDebug('performance discoveryCache=' + (cached ? 'hit' : pending ? 'shared' : 'miss'));
 	  }
 	  if (cached) {
 	    server.sessionId = cached.sessionId || '';
@@ -11365,7 +11648,7 @@
 	
 	  if (!editable) {
 	    warnings.push('Pin saved but storage failed; not editable');
-	    common.logDebug('timeline store save failed id=' + pin.id);
+	    common.logDebug('timeline store save failed');
 	  }
 	  if (warnings.length) {
 	    warning = common.truncate(warnings.join(' '), TIMELINE_RESULT_WARNING_MAX_CHARS);
@@ -11453,7 +11736,7 @@
 	    } catch (e) {}
 	    if (stored && !removed) {
 	      warning = 'Pin deleted but stored edit record could not be removed';
-	      common.logDebug('timeline store remove failed id=' + id);
+	      common.logDebug('timeline store remove failed');
 	    }
 	    callback(null, buildTimelineDeleteResult(id, warning, isLocal));
 	  });
@@ -12383,7 +12666,7 @@
 	  }
 	
 	  function doCall() {
-	    common.logDebug('mcp tool call server=' + toolInfo.server.label + ' tool=' + toolInfo.toolName + ' args=' + common.safeJson(args).substring(0, 240));
+	    common.logDebug('mcp tool call server=' + toolInfo.server.label + ' tool=' + toolInfo.toolName);
 	    mcpJsonRpc(toolInfo.server, 'tools/call', {
 	      name: toolInfo.toolName,
 	      arguments: args || {}
@@ -12429,17 +12712,13 @@
 	}
 	
 	function callBuiltinTool(toolInfo, args, requestId, callback) {
-	  if (toolInfo.logArguments !== false) {
-	    common.logDebug('builtin tool call name=' + toolInfo.name + ' args=' + common.safeJson(args).substring(0, 240));
-	  } else {
-	    common.logDebug('builtin tool call name=' + toolInfo.name + ' args=suppressed');
-	  }
+	  common.logDebug('builtin tool call name=' + toolInfo.name);
 	  toolInfo.call(args, requestId, function(error, resultText) {
 	    if (!watch.isCurrentRequest(requestId)) {
 	      return;
 	    }
 	    if (error) {
-	      common.logDebug('builtin tool error name=' + toolInfo.name + ' error=' + error);
+	      common.logDebug('builtin tool error name=' + toolInfo.name);
 	      callback(error);
 	      return;
 	    }
@@ -12857,6 +13136,10 @@
 	}
 	
 	function isIndependentReadTool(toolInfo) {
+	  if (toolInfo && toolInfo.kind === 'mcp') {
+	    var names = toolInfo.server && toolInfo.server.readOnlyTools;
+	    return Array.isArray(names) && names.indexOf(toolInfo.toolName) !== -1;
+	  }
 	  return !!toolInfo && toolInfo.kind === 'builtin' &&
 	    toolInfo.builtinName === 'web_fetch' &&
 	    toolInfo.executionClass === TOOL_EXECUTION_INDEPENDENT_READ;
@@ -13248,6 +13531,7 @@
 	    parsed = raw ? JSON.parse(raw) : null;
 	  } catch (e) {
 	    common.logDebug('timeline store parse failed');
+	    store.unreadable = true;
 	    return store;
 	  }
 	
@@ -13278,28 +13562,19 @@
 	}
 	
 	function saveStore(store) {
+	  if (store.unreadable) { return false; }
 	  sortNewestFirst(store.pins);
 	  while (store.pins.length > MAX_TIMELINE_PINS) {
 	    store.pins.pop();
 	  }
 	
-	  while (store.pins.length >= 0) {
-	    try {
-	      localStorage.setItem(STORE_KEY, JSON.stringify({
-	        version: 1,
-	        pins: store.pins
-	      }));
-	      return true;
-	    } catch (e) {
-	      if (!store.pins.length) {
-	        common.logDebug('timeline store write failed empty');
-	        return false;
-	      }
-	      store.pins.pop();
-	    }
+	  try {
+	    localStorage.setItem(STORE_KEY, JSON.stringify({ version: 1, pins: store.pins }));
+	    return true;
+	  } catch (e) {
+	    common.logDebug('timeline store write failed');
+	    return false;
 	  }
-	
-	  return false;
 	}
 	
 	function findIndex(store, id) {
@@ -13343,7 +13618,7 @@
 	  try {
 	    store = loadStore();
 	  } catch (e) {
-	    store = { version: 1, pins: [] };
+	    return false;
 	  }
 	
 	  index = findIndex(store, id);
@@ -13673,7 +13948,7 @@
 	    var number;
 	    if (lower.charAt(0) === '#') {
 	      number = lower.charAt(1) === 'x' ? parseInt(lower.substring(2), 16) : parseInt(lower.substring(1), 10);
-	      if (isNaN(number) || number < 0 || number > 0x10FFFF || number >= 0xD800 && number <= 0xDFFF) {
+	      if (isNaN(number) || number <= 0 || number > 0x10FFFF || number >= 0xD800 && number <= 0xDFFF) {
 	        return match;
 	      }
 	      if (number > 0xFFFF) {
@@ -13691,7 +13966,7 @@
 	}
 	
 	function htmlToMarkdown(source) {
-	  var text = String(source || '').substring(0, MAX_SOURCE_CHARS);
+	  var text = String(source || '').substring(0, MAX_SOURCE_CHARS).replace(/\u0000/g, '');
 	  var title = '';
 	  var links = [];
 	  var match;
@@ -13739,6 +14014,7 @@
 	  }
 	  text = text.replace(/\u0000(\d+)\u0000/g, function(all, index) {
 	    var link = links[parseInt(index, 10)];
+	    if (!link) { return ''; }
 	    return '[' + link.text + '](' + link.href + ')';
 	  });
 	  return trim(text).replace(/\n{3,}/g, '\n\n');
@@ -13802,7 +14078,11 @@
 	  if (host === 'localhost' || /\.localhost$|\.local$/.test(host) || host === 'metadata.google.internal') {
 	    return false;
 	  }
-	  return !isPrivateIpv4(host);
+	  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+	    return !/(^|\.)0\d/.test(host) && !isPrivateIpv4(host) &&
+	      !/^(?:192\.0\.|198\.(?:18|19)\.|198\.51\.100\.|203\.0\.113\.)/.test(host);
+	  }
+	  return /\.[a-z][a-z0-9-]*$/i.test(host) && !/\.(?:internal|lan|home|localdomain|arpa|0x[0-9a-f]+)$/.test(host);
 	}
 	
 	function safeSlice(text, offset, limit) {
@@ -13838,6 +14118,12 @@
 	  var limit = boundedNumber(args && args.limit, 1, MAX_LIMIT, DEFAULT_LIMIT);
 	  var request;
 	
+	  var complete = callback;
+	  callback = function(error, result) {
+	    var done = complete;
+	    complete = null;
+	    if (done) { done(error, result); }
+	  };
 	  if (!isSafeUrl(url)) {
 	    callback('URL must be a valid HTTP(S) URL');
 	    return;
@@ -13862,8 +14148,18 @@
 	      callback('Web fetch HTTP ' + request.status);
 	      return;
 	    }
-	    source = String(request.responseText || '');
-	    callback(null, sliceResult(htmlToMarkdown(source), offset, limit, source.length > MAX_SOURCE_CHARS));
+	    var result;
+	    try {
+	      if (request.responseURL && !isSafeUrl(request.responseURL)) {
+	        throw new Error('Unsafe destination');
+	      }
+	      source = String(request.responseText || '');
+	      result = sliceResult(htmlToMarkdown(source), offset, limit, source.length > MAX_SOURCE_CHARS);
+	    } catch (e) {
+	      callback('Web fetch destination or content rejected');
+	      return;
+	    }
+	    callback(null, result);
 	  };
 	  request.onerror = function() {
 	    watch.untrackXhr(requestId, request);
@@ -16746,6 +17042,8 @@
 	  });
 	}
 	
+	var summaryCache;
+	
 	function loadStore() {
 	  var parsed;
 	  var raw;
@@ -16755,10 +17053,11 @@
 	  var chat;
 	
 	  try {
-	    raw = localStorage.getItem(STORE_KEY) || '';
+	    raw = localStorage.getItem(STORE_KEY);
 	    parsed = raw ? JSON.parse(raw) : null;
 	  } catch (e) {
 	    common.logDebug('saved chats parse failed');
+	    store.unreadable = true;
 	    return store;
 	  }
 	
@@ -16781,6 +17080,7 @@
 	function saveStore(store) {
 	  var serialized;
 	
+	  if (store.unreadable) { return false; }
 	  sortNewestFirst(store.chats);
 	  while (store.chats.length > MAX_SAVED_CHATS) {
 	    store.chats.pop();
@@ -16792,21 +17092,14 @@
 	    serialized = serializeStore(store);
 	  }
 	
-	  while (store.chats.length >= 0) {
-	    try {
-	      localStorage.setItem(STORE_KEY, serialized);
-	      return true;
-	    } catch (e) {
-	      if (!store.chats.length) {
-	        common.logDebug('saved chats write failed empty');
-	        return false;
-	      }
-	      store.chats.pop();
-	      serialized = serializeStore(store);
-	    }
+	  try {
+	    localStorage.setItem(STORE_KEY, serialized);
+	    summaryCache = null;
+	    return true;
+	  } catch (e) {
+	    common.logDebug('chat store write failed');
+	    return false;
 	  }
-	
-	  return false;
 	}
 	
 	function findChatIndex(store, chatId) {
@@ -16823,11 +17116,14 @@
 	}
 	
 	function listChats() {
-	  var store = loadStore();
+	  var store;
 	  var result = [];
 	  var i;
 	  var chat;
 	
+	  if (summaryCache) { return JSON.parse(summaryCache); }
+	  store = loadStore();
+	  if (store.unreadable) { return []; }
 	  for (i = 0; i < store.chats.length; i += 1) {
 	    chat = store.chats[i];
 	    result.push({
@@ -16837,6 +17133,7 @@
 	    });
 	  }
 	
+	  summaryCache = JSON.stringify(result);
 	  return result;
 	}
 	
@@ -16907,8 +17204,7 @@
 	  }
 	
 	  store.chats.splice(index, 1);
-	  saveStore(store);
-	  return true;
+	  return saveStore(store);
 	}
 	
 	function deleteAllChats() {
@@ -16917,8 +17213,10 @@
 	  } catch (e) {
 	    try {
 	      localStorage.setItem(STORE_KEY, JSON.stringify({ version: 1, chats: [] }));
-	    } catch (e2) {}
+	    } catch (e2) { return false; }
 	  }
+	  summaryCache = null;
+	  return true;
 	}
 	
 	module.exports = {
@@ -17239,6 +17537,57 @@
 	  get: get,
 	  remember: remember
 	};
+
+
+/***/ }),
+/* 30 */
+/***/ (function(module, exports) {
+
+	// Responses SSE is cumulative in XHR. Only parse complete events once.
+	function create(onText) {
+	  var offset = 0;
+	  var answer = '';
+	  var emitted = 0;
+	  var response;
+	  var failed = false;
+	
+	  function read(source, final) {
+	    var boundary = /\r?\n\r?\n/g;
+	    var match;
+	    var data;
+	    var event;
+	    if (failed || source.length < offset) { return null; }
+	    boundary.lastIndex = offset;
+	    while ((match = boundary.exec(source))) {
+	      data = source.substring(offset, match.index).split(/\r?\n/).filter(function(line) {
+	        return line.indexOf('data:') === 0;
+	      }).map(function(line) { return line.substring(5); }).join('\n').trim();
+	      offset = boundary.lastIndex;
+	      if (!data || data === '[DONE]') { continue; }
+	      try { event = JSON.parse(data); } catch (e) { failed = true; return null; }
+	      if (!event || event.type === 'error' || event.type === 'response.failed') {
+	        failed = true;
+	        return null;
+	      }
+	      if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {
+	        if (answer.length < 6000) { answer += event.delta.substring(0, 6000 - answer.length); }
+	      } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
+	        response = event.response;
+	      }
+	    }
+	    // Avoid sending partial markup, reasoning blocks, or a trailing surrogate.
+	    if (!final && !response && answer.length - emitted >= (emitted ? 240 : 32) &&
+	        !/[<*]|[\ud800-\udbff]$/.test(answer)) {
+	      emitted = answer.length;
+	      onText(answer);
+	    }
+	    return response;
+	  }
+	
+	  return { read: read };
+	}
+	
+	module.exports = { create: create };
 
 
 /***/ })

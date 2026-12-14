@@ -717,6 +717,24 @@ test('web_fetch never exceeds small limits and preserves entity Unicode', functi
   assert.equal(results[0].result.length, 1);
 });
 
+test('web conversion handles reserved characters and rejects private redirect content once', function() {
+  var harness = createHarness();
+  var fetcher = require(webFetchPath);
+  assert.equal(fetcher.htmlToMarkdown('a\u00000\u0000b'), 'a0b');
+  assert.doesNotThrow(function() { fetcher.htmlToMarkdown('a&#0;0&#0;b'); });
+  var replies = [];
+  fetcher.fetch({ url: 'https://example.test' }, 1, harness.watch, function(error, text) {
+    replies.push([error, text]);
+  });
+  var xhr = FakeXMLHttpRequest.last();
+  xhr.responseURL = 'https://localhost/';
+  xhr.respond(200, 'private');
+  xhr.networkError();
+  assert.equal(replies.length, 1);
+  assert.match(replies[0][0], /rejected/);
+  assert.equal(replies[0][1], undefined);
+});
+
 test('web_fetch rejects malformed and private URLs before creating a request', function() {
   var harness = createHarness();
   var results;
@@ -913,6 +931,28 @@ test('web_fetch reports network and timeout errors', function() {
   assert.equal(FakeXMLHttpRequest.last().timeout, 30000);
   FakeXMLHttpRequest.last().timeOut();
   assert.match(results[0].error, /timed out/);
+});
+
+test('only configured MCP reads overlap and the following write waits', function() {
+  var harness = createHarness();
+  var map;
+  var results;
+  harness.tools.discoverPhoneTools(mcpSettings([{
+    enabled: true, label: 'Docs', url: 'https://docs.example.test', readOnlyTools: 'lookup'
+  }]), 7, function(error, definitions, value) { assert.ifError(error); map = value; });
+  FakeXMLHttpRequest.last().respond(200, { result: { protocolVersion: '2025-06-18' } });
+  FakeXMLHttpRequest.last().respond(202, '');
+  FakeXMLHttpRequest.last().respond(200, { result: { tools: [{ name: 'lookup' }, { name: 'save' }] } });
+  harness.tools.runToolCalls(7, ['lookup', 'lookup', 'save'].map(function(name, i) {
+    return { name: 'Docs__' + name, id: 'job' + i, arguments: {} };
+  }), map, function(value) { results = value; });
+  assert.equal(FakeXMLHttpRequest.instances.length, 5);
+  FakeXMLHttpRequest.instances[4].respond(200, { result: { content: [] } });
+  assert.equal(FakeXMLHttpRequest.instances.length, 5);
+  FakeXMLHttpRequest.instances[3].respond(200, { result: { content: [] } });
+  assert.equal(FakeXMLHttpRequest.instances.length, 6);
+  FakeXMLHttpRequest.last().respond(200, { result: { content: [] } });
+  assert.deepEqual(results.map(function(row) { return row.id; }), ['job0', 'job1', 'job2']);
 });
 
 test('web_fetch runs independent reads with a bound and returns results in call order', function() {

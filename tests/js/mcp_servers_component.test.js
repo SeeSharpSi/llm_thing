@@ -48,6 +48,7 @@ test('parses malformed and empty values into one blank server', function() {
     url: '',
     description: '',
     allowedTools: '',
+    readOnlyTools: '',
     maxToolCalls: '',
     authorization: '',
     headers: []
@@ -62,6 +63,7 @@ test('renders, escapes, collects, and serializes server data', function() {
     url: ' https://example.test/mcp ',
     description: ' Search & read ',
     allowedTools: ' search ',
+    readOnlyTools: ' search ',
     maxToolCalls: ' 0 ',
     authorization: ' secret ',
     headers: [{ name: ' X-Key ', value: ' value "quoted" ' }]
@@ -76,6 +78,7 @@ test('renders, escapes, collects, and serializes server data', function() {
     url: 'https://example.test/mcp',
     description: 'Search & read',
     allowedTools: 'search',
+    readOnlyTools: 'search',
     maxToolCalls: '0',
     authorization: 'secret',
     headers: [{ name: 'X-Key', value: 'value "quoted"' }]

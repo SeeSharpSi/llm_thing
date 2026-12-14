@@ -13,6 +13,15 @@ test.afterEach(function() {
   load.clearModule(settingsPath);
 });
 
+test('failed settings writes leave the previous model active', function() {
+  global.localStorage = new FakeLocalStorage();
+  var settings = require(settingsPath);
+  assert.equal(settings.saveSettings({ Model: 'first' }), true);
+  global.localStorage.failWrites = 1;
+  assert.equal(settings.saveSettings({ Model: 'second' }), false);
+  assert.equal(settings.loadSettings().Model, 'first');
+});
+
 test('DEFAULT_SETTINGS owns no transient configuration action fields', function() {
   var settings = require(settingsPath);
 

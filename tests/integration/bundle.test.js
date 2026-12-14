@@ -229,6 +229,85 @@ function emitActionApproval(pebble, requestId, approvalId, decision) {
   } });
 }
 
+function streamHarness() {
+  var pebble = createBundleHarness({
+    llm_thing_settings: JSON.stringify({
+      Endpoint: 'https://offline.invalid/v1/responses', ApiKey: 'fixture', MaxToolCalls: 0,
+      StreamResponses: true, PerformanceDiagnostics: true
+    })
+  }, true).pebble;
+  pebble.emit('ready');
+  flushManualSends(pebble);
+  pebble.emit('appmessage', { payload: { RequestId: 712, RequestText: 'question' } });
+  flushManualSends(pebble);
+  assert.equal(JSON.parse(FakeXMLHttpRequest.last().body).stream, true);
+  return pebble;
+}
+
+test('streamed Responses render before HTTP completion and resume after a delayed watch ACK', function() {
+  var pebble = streamHarness();
+  var request = FakeXMLHttpRequest.last();
+  var prefix = 'The first part of a longer streamed response.';
+  request.status = 200;
+  request.responseText = 'data: {"type":"response.output_text.delta","delta":"' + prefix;
+  request.onprogress();
+  assert.equal(pebble.pendingSendCount(), 0);
+  request.responseText += '"}\r\n\r\n';
+  request.onprogress();
+  pebble.flushNextSend();
+  assert.equal(pebble.messages.at(-1).ResponseChunk, prefix);
+  request.respond(200, request.responseText + 'data: ' + JSON.stringify({
+    type: 'response.completed', response: { output_text: prefix + ' Done.' }
+  }) + '\n\n');
+  flushManualSends(pebble);
+  var chunks = pebble.messages.filter(function(m) { return m.ResponseChunk; });
+  assert.deepEqual(chunks.map(function(m) { return m.ResponseChunkIndex; }), [0, 1]);
+  assert.equal(chunks.map(function(m) { return m.ResponseChunk; }).join(''), prefix + ' Done.');
+  assert.equal(pebble.messages.at(-1).ResponseDone, 1);
+});
+
+test('incomplete stream falls back once to a buffered response', function() {
+  var pebble = streamHarness();
+  FakeXMLHttpRequest.last().respond(200, 'data: [DONE]\n\n');
+  assert.equal(FakeXMLHttpRequest.instances.length, 2);
+  assert.equal(JSON.parse(FakeXMLHttpRequest.last().body).stream, undefined);
+  FakeXMLHttpRequest.last().respond(200, { output_text: 'Recovered' });
+  flushManualSends(pebble);
+  assert.equal(pebble.messages.at(-2).ResponseChunk, 'Recovered');
+  assert.equal(pebble.messages.at(-1).ResponseDone, 1);
+});
+
+test('Clay storage failure leaves active settings intact and notifies the watch', function() {
+  var harness = createBundleHarness({ llm_thing_settings: '{"FontSize":18}' });
+  harness.localStorage.failWrites = 1;
+  harness.pebble.emit('webviewclosed', { response: '{"FontSize":24}' });
+  assert.match(harness.pebble.messages.at(-1).SettingsError, /not saved/);
+  assert.equal(JSON.parse(harness.localStorage.getItem('llm_thing_settings')).FontSize, 18);
+});
+
+test('failed chat deletion never sends a success acknowledgement', function() {
+  var harness = createBundleHarness({
+    llm_thing_settings: '{"PreserveChats":true}',
+    llm_thing_saved_chats_v1: JSON.stringify({ chats: [
+      { id: 'chat', messages: [{ role: 'user', content: 'fixture' }] }
+    ] })
+  });
+  harness.localStorage.failWrites = 1;
+  harness.pebble.emit('appmessage', { payload: { PastChatDelete: 'chat', PastTransferId: 4 } });
+  assert.equal(harness.pebble.messages.length, 1);
+  assert.equal(harness.pebble.messages[0].PastTransferId, 4);
+  assert.match(harness.pebble.messages[0].PastChatsError, /delete/);
+});
+
+test('canceling a saved chat transfer stops the chain after the outstanding ACK', function() {
+  var harness = createBundleHarness({ llm_thing_settings: '{"PreserveChats":true}' }, true);
+  harness.pebble.emit('appmessage', { payload: { PastChatsRequest: 1, PastTransferId: 8 } });
+  harness.pebble.emit('appmessage', { payload: { PastTransferCancel: 8 } });
+  flushManualSends(harness.pebble);
+  assert.equal(harness.pebble.messages.length, 1);
+  assert.equal(harness.pebble.messages[0].PastChatsReset, 1);
+});
+
 test('built PebbleKit bundle loads and registers runtime handlers', function() {
   var harness = createBundleHarness();
   var pebble = harness.pebble;

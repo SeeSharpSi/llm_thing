@@ -110,7 +110,7 @@ test('saved archive byte cap retains newest whole chats', function() {
   assert.ok(Buffer.byteLength(global.localStorage.getItem('llm_thing_saved_chats_v1'), 'utf8') <= store.MAX_SAVED_CHAT_STORAGE_BYTES);
 });
 
-test('store caps chat count and evicts oldest chats on quota failure', function() {
+test('store caps chat count and preserves chats on write failure', function() {
   var chats = [];
   var i;
   var store;
@@ -132,10 +132,11 @@ test('store caps chat count and evicts oldest chats on quota failure', function(
 
   global.localStorage.failWrites = 1;
   saved = store.saveChatHistory(null, [{ role: 'user', content: 'new chat' }]);
-  assert.ok(saved);
-  assert.equal(store.listChats().length, 19);
-  assert.equal(store.getChat('chat-2'), null);
-  assert.equal(store.getChat('chat-3'), null);
+  assert.equal(saved, null);
+  assert.equal(store.listChats().length, 20);
+  global.localStorage.failWrites = 1;
+  assert.equal(store.deleteChat('chat-2'), false);
+  assert.ok(store.getChat('chat-2'));
 });
 
 test('deleteAllChats falls back to writing an empty store', function() {
