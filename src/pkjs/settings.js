@@ -18,6 +18,7 @@ var DEFAULT_SETTINGS = {
   McpDiscoveryTimeoutMs: DEFAULT_MCP_DISCOVERY_TIMEOUT_MS,
   SystemPrompt: 'You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists. The current date-time is $DATETIME.',
   PerformanceDiagnostics: false,
+  CodeMode: false,
   StreamResponses: false,
   ShowThinking: false,
   ShowInputContextSize: false,
@@ -116,6 +117,7 @@ function extend(base, extra) {
   }
 
   result.PerformanceDiagnostics = result.PerformanceDiagnostics === true || result.PerformanceDiagnostics === 1 || result.PerformanceDiagnostics === '1';
+  result.CodeMode = result.CodeMode === true || result.CodeMode === 1 || result.CodeMode === '1';
   result.StreamResponses = result.StreamResponses === true || result.StreamResponses === 1 || result.StreamResponses === '1';
   result.ShowThinking = result.ShowThinking === true || result.ShowThinking === 1 || result.ShowThinking === '1';
   result.ShowInputContextSize = result.ShowInputContextSize === true || result.ShowInputContextSize === 1 || result.ShowInputContextSize === '1';

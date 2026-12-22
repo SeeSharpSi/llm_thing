@@ -4579,7 +4579,8 @@ function runToolCalls(requestId, toolCalls, toolMap, callback) {
     watch.progressToolStart(
       requestId,
       formatToolActiveTitle(job.name, job.toolInfo),
-      job.toolInfo.logArguments === false ? 'checking action request' : formatToolCallDetail(job.args),
+      job.toolInfo.name === 'execute' ? 'Running script' :
+        job.toolInfo.logArguments === false ? 'checking action request' : formatToolCallDetail(job.args),
       job.progressId,
       formatToolLabel(job.toolInfo)
     );

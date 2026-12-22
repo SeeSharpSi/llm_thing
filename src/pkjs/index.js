@@ -47,6 +47,7 @@ function clayCustomFn() {
       'HealthToolEnabled',
       'SleepToolEnabled',
       'PebbleMemoryToolEnabled',
+      'CodeMode',
       'MaxToolCalls'
     ];
     var toolRoots = [];

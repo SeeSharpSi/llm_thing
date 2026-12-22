@@ -1,7 +1,7 @@
 {
   "name": "llm_thing",
   "author": "SilasT",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "keywords": [
     "pebble-app"
   ],
@@ -10,6 +10,7 @@
     "node": "^20.19.0 || ^22.13.0 || >=24.0.0"
   },
   "scripts": {
+    "build:worker": "node scripts/build-code-worker.js",
     "test": "npm run test:js && npm run test:c",
     "test:js": "node --test tests/js/*.test.js",
     "test:c": "sh tests/c/run.sh",
@@ -135,7 +136,8 @@
       "SettingsError",
       "StreamResponses",
       "PerformanceDiagnostics",
-      "ModelListJson"
+      "ModelListJson",
+      "CodeMode"
     ],
     "resources": {
       "media": [
@@ -152,6 +154,8 @@
     }
   },
   "devDependencies": {
-    "jsdom": "^29.1.1"
+    "esbuild": "0.28.2",
+    "jsdom": "^29.1.1",
+    "psychoscript": "0.20.0"
   }
 }

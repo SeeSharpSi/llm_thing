@@ -32,6 +32,9 @@ function createBundleHarness(storageValues, manualSends, pluginOptions) {
   };
 
   FakeXMLHttpRequest.reset();
+  if (pluginOptions && pluginOptions.worker) {
+    Object.assign(sandbox, pluginOptions.worker);
+  }
   if (pluginOptions) {
     pebble.enumeratePlugins = function() { return pluginOptions.plugins || []; };
     pebble.pluginSubscriptions = [];
@@ -243,6 +246,111 @@ function streamHarness() {
   assert.equal(JSON.parse(FakeXMLHttpRequest.last().body).stream, true);
   return pebble;
 }
+
+// Run the exact worker embedded by the Pebble SDK, with a browser message shim.
+function workerHost(t) {
+  const workers = [];
+  t.after(() => Promise.all(workers.map(worker => worker.terminate())));
+  return {
+    Blob: class { constructor(parts) { this.source = parts.join(''); } },
+    URL: { createObjectURL: blob => blob.source, revokeObjectURL() {} },
+    Worker: class {
+      constructor(source) {
+        const prelude = `import { parentPort } from 'node:worker_threads';
+          globalThis.self = globalThis;
+          self.postMessage = message => parentPort.postMessage(message);
+          parentPort.on('message', data => self.onmessage({ data }));\n`;
+        const url = new URL('data:text/javascript;base64,' + Buffer.from(prelude + source).toString('base64'));
+        this.worker = new (require('node:worker_threads').Worker)(url);
+        workers.push(this.worker);
+        this.worker.on('message', data => this.onmessage({ data }));
+        this.worker.on('error', error => this.onerror(error));
+      }
+      postMessage(data) { this.worker.postMessage(data); }
+      terminate() { this.worker.terminate(); }
+    },
+    workers
+  };
+}
+
+async function until(check) {
+  const deadline = Date.now() + 6500;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail('Timed out waiting for worker message');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+function codeRequest(settings, options) {
+  const harness = createBundleHarness({
+    llm_thing_settings: JSON.stringify(Object.assign({
+      Endpoint: 'https://offline.invalid/v1/responses', ApiKey: 'fixture',
+      MaxToolCalls: 2, PebbleMemoryToolEnabled: true
+    }, settings))
+  }, false, options);
+  harness.pebble.emit('ready');
+  harness.pebble.emit('appmessage', { payload: { RequestId: 771, RequestText: 'Test script' } });
+  return harness;
+}
+
+test('Code Mode defaults off and falls back when workers are unavailable', t => {
+  const worker = workerHost(t);
+  codeRequest({}, { worker });
+  assert.equal(worker.workers.length, 0);
+  for (const settings of [{}, { CodeMode: true }]) {
+    codeRequest(settings);
+    const names = JSON.parse(FakeXMLHttpRequest.last().body).tools.map(tool => tool.name);
+    assert.ok(names.includes('pebble_memory_search'));
+    assert.ok(!names.includes('execute'));
+  }
+  codeRequest({ CodeMode: true, MaxToolCalls: 0 }, { worker });
+  assert.equal(worker.workers.length, 0);
+});
+
+const requiresWorkerRuntime = { skip: Number(process.versions.node.split('.')[0]) < 24 };
+test('Code Mode confines scripts and charges nested calls against the request budget', requiresWorkerRuntime, async t => {
+  const worker = workerHost(t);
+  codeRequest({ CodeMode: true }, { worker });
+  await until(() => FakeXMLHttpRequest.last());
+  const request = FakeXMLHttpRequest.last();
+  const tools = JSON.parse(request.body).tools;
+  assert.deepEqual(tools.map(tool => tool.name), ['execute']);
+  respondWithActionCall(request, tools[0], { code: `
+    const saved = await tools.pebble_memory_save({text:"fixture"});
+    const page = await tools.pebble_memory_search({});
+    try { await tools.pebble_memory_save({text:"over budget"}); }
+    catch (e) { return [saved.status, page.items[0].text, e.message, typeof fetch,
+      typeof Pebble, typeof localStorage, typeof tools.execute, search("memory").total]; }
+  ` }, 'script');
+  await until(() => FakeXMLHttpRequest.last() !== request);
+  const body = JSON.parse(FakeXMLHttpRequest.last().body);
+  const output = body.input.find(entry => entry.type === 'function_call_output').output;
+  assert.match(output, /saved.*fixture.*budget exhausted.*undefined.*undefined.*undefined.*undefined.*3/i);
+  assert.ok(!body.tools || !body.tools.length);
+});
+
+test('Code Mode waits for watch approval and cancels the worker on BACK', requiresWorkerRuntime, async t => {
+  const worker = workerHost(t);
+  const uuid = '35345678-1234-4234-8234-123456789abc';
+  const { pebble } = codeRequest({
+    CodeMode: true, PluginActionsJson: JSON.stringify([{ plugin: uuid, action: 'turn_on', confirm: true }])
+  }, { worker, plugins: [pluginAction(uuid, 'turn_on', {
+    type: 'object', properties: { on: { type: 'boolean' } }, required: ['on']
+  })] });
+  await until(() => FakeXMLHttpRequest.last());
+  const request = FakeXMLHttpRequest.last();
+  respondWithActionCall(request, { name: 'execute' }, {
+    code: 'return await tools[search("pebble_plugin_action_").items[0].name]({on:true})'
+  }, 'script');
+  await until(() => actionApprovalMessage(pebble, 771));
+  const approval = actionApprovalMessage(pebble, 771);
+  assert.equal(pebble.actionInvocations.length, 0);
+  pebble.emit('appmessage', { payload: { RequestCancel: 1, RequestId: 771 } });
+  emitActionApproval(pebble, 771, approval.ApprovalId, 1);
+  await until(() => worker.workers[0].threadId === -1);
+  assert.equal(pebble.actionInvocations.length, 0);
+  assert.equal(FakeXMLHttpRequest.last(), request);
+});
 
 test('streamed Responses render before HTTP completion and resume after a delayed watch ACK', function() {
   var pebble = streamHarness();

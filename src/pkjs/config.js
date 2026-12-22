@@ -255,6 +255,13 @@ module.exports = [
         "defaultValue": false
       },
       {
+        "type": "toggle",
+        "messageKey": "CodeMode",
+        "label": "Code Mode (experimental)",
+        "description": "Let the model run scripts on this phone using enabled tools. Requires a supported worker runtime. Falls back to ordinary tools if unavailable.",
+        "defaultValue": false
+      },
+      {
         "type": "input",
         "messageKey": "MaxToolCalls",
         "label": "Max Tool Calls",

@@ -18,6 +18,7 @@ extern uint32_t MESSAGE_KEY_BackgroundColor;
 extern uint32_t MESSAGE_KEY_BoldTextColor;
 extern uint32_t MESSAGE_KEY_BuzzStrength;
 extern uint32_t MESSAGE_KEY_ChatReset;
+extern uint32_t MESSAGE_KEY_CodeMode;
 extern uint32_t MESSAGE_KEY_ConfigAction;
 extern uint32_t MESSAGE_KEY_Endpoint;
 extern uint32_t MESSAGE_KEY_FontSize;

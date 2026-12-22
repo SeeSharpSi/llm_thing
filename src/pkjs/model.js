@@ -5,6 +5,7 @@ var chatStore = require('./chat_store');
 var endpointCache = require('./endpoint_cache');
 var opencodeSession = require('./opencode_session');
 var responseStream = require('./response_stream');
+var codeMode = require('./code_mode');
 var streamBuffered = false;
 
 var CANDIDATE_PROTOCOL_ORDER = ['responses', 'chat', 'messages'];
@@ -110,7 +111,7 @@ function buildToolGuidance(toolDefinitions, maxToolCalls) {
     '\nOnly phone-side tools listed here are enabled in app settings.' +
     '\nYou may use at most ' + maxToolCalls + ' tool call(s) total for this request.';
 
-  if (hasTimelineTools(toolDefinitions)) {
+  if (hasTimelineTools(toolDefinitions) || toolDefinitions[0].timelineInScript) {
     text += '\nTimeline tool rules:' +
       '\n- For reminder requests or phrases like "remind me", call pebble_timeline_create_reminder.' +
       '\n- This creates a scheduled Pebble Timeline reminder notification attached to a pin, not an OS/system alarm. For an alarm request, explain this limitation and offer the Timeline reminder as the available alternative; never claim a system alarm was set.' +
@@ -518,6 +519,10 @@ function clearCompletionTimers(context) {
   }
 
   timers = context.timers.slice();
+  if (context.codeMode) {
+    context.codeMode.close();
+    context.codeMode = null;
+  }
   context.timers = [];
   for (i = 0; i < timers.length; i += 1) {
     clearTimeout(timers[i].id);
@@ -2687,12 +2692,34 @@ function completeWithTools(requestId, settings, conversation, toolDefinitions, t
       completionContext.toolsStarted = true;
     }
     var toolStart = Date.now();
+    var extraCalls = 0;
+    var session = completionContext.codeMode;
+    if (session) {
+      // Reserve one slot per outer call. Its first nested call uses that slot.
+      session.dispatch = function(name, input, included, done) {
+        var available = remainingToolCalls - originalToolCalls.length - extraCalls;
+        var call = { name: name, arguments: input };
+        var plan;
+        if (!isCurrentCompletion(completionContext)) { return; }
+        if (!included && available <= 0) { done({ error: 'Tool call budget exhausted' }); return; }
+        if (!included) { extraCalls += 1; }
+        if (!Object.prototype.hasOwnProperty.call(session.hostTools, name)) {
+          done({ error: 'Unknown or unavailable tool' });
+          return;
+        }
+        plan = planToolCallsByBudget([call], session.hostTools, 1, mcpToolCallCounts);
+        if (!plan.toolCalls.length) { done(plan.plan[0].result); return; }
+        tools.runToolCalls(requestId, [call], session.hostTools, function(rows) { done(rows[0]); });
+      };
+    }
     tools.runToolCalls(requestId, toolCalls, toolMap, function(results) {
       if (settings.PerformanceDiagnostics) { common.logDebug('performance toolBatchMs=' + (Date.now() - toolStart)); }
       if (!isCurrentCompletion(completionContext)) {
         return;
       }
       results = mergePlannedToolResults(budgetPlan.plan, results);
+      usedToolCalls += extraCalls;
+      remainingToolCalls -= extraCalls;
       if (usedToolCalls + results.length >= settings.MaxToolCalls) {
         noMoreTools = true;
       }
@@ -2798,23 +2825,47 @@ function startCompletion(context, settings) {
       return;
     }
 
-    toolInstructions = buildToolInstructions(discoveredTools, settings.MaxToolCalls,
+    function begin() {
+      toolInstructions = buildToolInstructions(discoveredTools, settings.MaxToolCalls,
         !isNativeToolsUnsupported(settings));
-    unavailableDetail = formatMcpUnavailableDetail(unavailableServers);
-    if (unavailableDetail) {
-      context.mcpUnavailableDetail = unavailableDetail;
+      unavailableDetail = formatMcpUnavailableDetail(unavailableServers);
+      if (unavailableDetail) {
+        context.mcpUnavailableDetail = unavailableDetail;
+      }
+      conversation = buildConversation(settings, userText, toolInstructions,
+          context.historyAtStart);
+      common.logDebug('tools discover done tools=' + discoveredTools.length + ' nativeUnsupported=' + (isNativeToolsUnsupported(settings) ? '1' : '0'));
+      watch.progressDone(requestId, 'Tools loaded', context.codeMode ? 'Code Mode' : discoveredTools.length + ' tools');
+      mode = isNativeToolsUnsupported(settings) ? 'text' : 'native';
+      completeWithTools(requestId, settings, conversation, discoveredTools, toolMap, mode,
+          0, 0, {}, '', MAX_TOOL_RESULTS_TOTAL_CHARS,
+          function(completionError, text, meta) {
+            finishToolCompletion(context, settings, conversation, discoveredTools, toolMap,
+                mode, completionError, text, meta);
+          });
     }
-    conversation = buildConversation(settings, userText, toolInstructions,
-        context.historyAtStart);
-    common.logDebug('tools discover done tools=' + discoveredTools.length + ' nativeUnsupported=' + (isNativeToolsUnsupported(settings) ? '1' : '0'));
-    watch.progressDone(requestId, 'Tools loaded', discoveredTools.length + ' tools');
-    mode = isNativeToolsUnsupported(settings) ? 'text' : 'native';
-    completeWithTools(requestId, settings, conversation, discoveredTools, toolMap, mode,
-        0, 0, {}, '', MAX_TOOL_RESULTS_TOTAL_CHARS,
-        function(completionError, text, meta) {
-          finishToolCompletion(context, settings, conversation, discoveredTools, toolMap,
-              mode, completionError, text, meta);
-        });
+
+    if (!settings.CodeMode) { begin(); return; }
+    var session = codeMode.create(discoveredTools, function() { return isCurrentCompletion(context); });
+    context.codeMode = session;
+    session.start(function(ok) {
+      if (!isCurrentCompletion(context)) { return; }
+      if (ok) {
+        session.hostTools = toolMap;
+        session.definition.timelineInScript = hasTimelineTools(discoveredTools);
+        discoveredTools = [session.definition];
+        toolMap = {
+          execute: {
+            kind: 'builtin', name: 'execute', label: 'Code Mode', logArguments: false,
+            parameters: session.definition.parameters, call: session.execute, structuredResult: true
+          }
+        };
+      } else {
+        context.codeMode = null;
+        watch.progressSet(requestId, 'Code Mode unavailable', 'Using ordinary tools');
+      }
+      begin();
+    });
   });
 }
 

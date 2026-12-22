@@ -157,6 +157,23 @@ limits are explicitly shortened with `titleTruncated` or `timeTruncated`.
 
 ## Tools And MCP
 
+**Code Mode (experimental)** is off by default. Open **Built-in Tools**, enable
+**Code Mode**, leave **Max Tool Calls** above zero, and save. On supported phones
+the model gets an `execute` tool. Scripts run locally in a Psychoscript worker.
+They can search enabled tool schemas with `search("term", offset)` and call
+`await tools["exact_name"]({...})` sequentially. Only the returned value or
+error goes back to the model. If worker startup fails, ordinary tools remain
+available for that request.
+
+Each script uses at least one tool slot. Two calls in one script use two slots.
+Existing per-server limits, input validation and watch approvals still apply.
+Scripts have a 4,000-character source limit, 250 ms of interpreter time and
+6,000 bytes of output. BACK stops the worker but cannot undo completed actions.
+
+The generated worker in `src/pkjs/code_worker.json` includes dependency licenses.
+After editing `scripts/code-worker.mjs` or updating Psychoscript, run
+`npm run build:worker` with Node 24 or later, then `pebble build`.
+
 Enabled phone tools execute automatically without confirmation prompts, except
 plugin actions configured to ask first.
 Web Fetch, Geolocation, Timeline, Health, Sleep, Pebble Memory, and each MCP
