@@ -1,7 +1,7 @@
 {
   "name": "llm_thing",
   "author": "SilasT",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "keywords": [
     "pebble-app"
   ],
@@ -10,6 +10,7 @@
     "node": "^20.19.0 || ^22.13.0 || >=24.0.0"
   },
   "scripts": {
+    "build:config": "node scripts/build-config.js",
     "build:worker": "node scripts/build-code-worker.js",
     "test": "npm run test:js && npm run test:c",
     "test:js": "node --test tests/js/*.test.js",
@@ -17,13 +18,12 @@
     "test:bundle": "node --test tests/integration/*.test.js",
     "test:coverage": "node --test --experimental-test-coverage tests/js/*.test.js"
   },
-  "dependencies": {
-    "@rebble/clay": "1.0.10"
-  },
   "pebble": {
     "displayName": "LLM Thing",
     "uuid": "cfee9469-e9db-4f5b-a219-b4d438d35f17",
     "sdkVersion": "3",
+    "manifestVersion": 2,
+    "configPage": "config.html",
     "enableMultiJS": true,
     "capabilities": [
       "configurable",
@@ -36,6 +36,7 @@
       "Location",
       "Timeline",
       "Health",
+      "WatchMicrophone",
       "ShowNotifications"
     ],
     "targetPlatforms": [
@@ -137,7 +138,34 @@
       "StreamResponses",
       "PerformanceDiagnostics",
       "ModelListJson",
-      "CodeMode"
+      "CodeMode",
+      "AudioMode",
+      "AudioEndpoint",
+      "AudioApiKey",
+      "AudioModel",
+      "SpokenReplies",
+      "AudioVoice",
+      "ConfirmPlayback",
+      "PlaybackVolume",
+      "AudioStart",
+      "AudioReady",
+      "AudioSubmit",
+      "AudioReply",
+      "AudioOffset",
+      "AudioBytes",
+      "ProviderHeadersJson",
+      "AudioHeadersJson",
+      "ProvidersJson",
+      "MainProviderId",
+      "AudioProviderId",
+      "CustomTranscription",
+      "TranscriptionProviderId",
+      "TranscriptionModel",
+      "CustomTts",
+      "TtsProviderId",
+      "TtsModel",
+      "TtsPrompt",
+      "SettingsPreview"
     ],
     "resources": {
       "media": [
@@ -154,6 +182,7 @@
     }
   },
   "devDependencies": {
+    "@rebble/clay": "1.0.10",
     "esbuild": "0.28.2",
     "jsdom": "^29.1.1",
     "psychoscript": "0.20.0"

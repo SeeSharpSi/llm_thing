@@ -6,15 +6,23 @@ var endpointCache = require('./endpoint_cache');
 var opencodeSession = require('./opencode_session');
 var responseStream = require('./response_stream');
 var codeMode = require('./code_mode');
-var streamBuffered = false;
+var audioCodec = require('./audio_codec');
+var parseHeaders = require('./provider_headers');
+var modelRequest = require('./model_request');
+var hasTimelineTools = modelRequest.hasTimelineTools;
+var contextBudget = require('./context_budget');
+var fitRequestContext = contextBudget.fitRequestContext;
+var modelTransport = require('./model_transport'), transportRuntime = modelTransport.createRuntime();
 
-var CANDIDATE_PROTOCOL_ORDER = ['responses', 'chat', 'messages'];
-var CANONICAL_SUFFIX_BY_PROTOCOL = {
-  responses: '/responses',
-  chat: '/chat/completions',
-  messages: '/messages'
-};
-var CACHE_PROTOCOL_NAMES = { 'responses': true, 'chat-completions': true, 'messages': true };
+var providerRoutes = require('./provider_routes').create(endpointCache);
+var CANONICAL_SUFFIX_BY_PROTOCOL = providerRoutes.CANONICAL_SUFFIX_BY_PROTOCOL;
+var endpointProtocol = providerRoutes.endpointProtocol;
+var cacheProtocolNameFromInternal = providerRoutes.cacheProtocolNameFromInternal;
+var isExplicitApiMode = providerRoutes.isExplicitApiMode;
+var shallowCopySettings = providerRoutes.shallowCopySettings;
+var buildEndpointPlan = providerRoutes.buildEndpointPlan;
+var isChatEndpoint = providerRoutes.isChatEndpoint;
+var isMessagesEndpoint = providerRoutes.isMessagesEndpoint;
 
 var s_chat_history = [];
 var s_saved_chat_history = [];
@@ -23,27 +31,17 @@ var s_conversation_generation = 0;
 var s_active_completion = null;
 var s_retry_capsule = null;
 var s_native_unsupported_keys = {};
-var MAX_TOOL_RESULT_CHARS = 6000;
-var MAX_TOOL_RESULTS_TOTAL_CHARS = 12000;
-var MAX_RETRY_CAPSULE_BYTES = 64 * 1024;
-var MAX_RETRY_CAPSULE_NODES = 4096;
-var MAX_RETRY_CAPSULE_DEPTH = 32;
-var TOOL_RESULT_TRUNCATION_SUFFIX = '... [truncated]';
-var TOOL_RESULT_ERROR_RESERVE_CHARS = 96;
-var TOOL_RESULT_ERROR_OMISSION = 'Tool result omitted: budget exhausted';
-var TOOL_ERROR_OMISSION = 'Tool error omitted: exceeds reserved allowance';
-var TOOL_CAP_NOTICE = 'Tool call budget exhausted. FINAL ANSWER ONLY. Use output.';
-var DEFAULT_MESSAGES_MAX_TOKENS = 4096;
+var retryState = require('./retry_state');
+var toolResults = require('./tool_results');
 var ANTHROPIC_API_VERSION = '2023-06-01';
 var NATIVE_UNSUPPORTED_TTL_MS = 5 * 60 * 1000;
 
 function nativeUnsupportedKey(settings) {
-  return String((settings && settings.Endpoint) || '').toLowerCase() + '|' +
-    String((settings && settings.ApiMode) || 'auto') + '|' +
-    String((settings && settings.Model) || '');
+  return JSON.stringify([settings.MainProviderId, settings.Endpoint, settings.ApiMode, settings.Model]);
 }
 
 function isNativeToolsUnsupported(settings) {
+  if (settings.NativeToolsSupported === false) { return true; }
   var key = nativeUnsupportedKey(settings);
   var markedAt = s_native_unsupported_keys[key];
 
@@ -64,340 +62,25 @@ function markNativeToolsUnsupported(settings) {
   s_native_unsupported_keys[nativeUnsupportedKey(settings)] = new Date().getTime();
 }
 
-function pad2(value) {
-  return value < 10 ? '0' + value : String(value);
-}
-
-function formatDateTime(date) {
-  var offsetMinutes = -date.getTimezoneOffset();
-  var offsetSign = offsetMinutes >= 0 ? '+' : '-';
-  var absOffset = Math.abs(offsetMinutes);
-
-  return date.getFullYear() + '-' +
-    pad2(date.getMonth() + 1) + '-' +
-    pad2(date.getDate()) + ' ' +
-    pad2(date.getHours()) + ':' +
-    pad2(date.getMinutes()) + ':' +
-    pad2(date.getSeconds()) + ' GMT' +
-    offsetSign +
-    pad2(Math.floor(absOffset / 60)) + ':' +
-    pad2(absOffset % 60);
-}
-
-function expandSystemPromptVariables(prompt) {
-  return String(prompt || '').replace(/\$DATETIME/g, formatDateTime(new Date()));
-}
-
-function hasTimelineTools(tools) {
-  var i;
-
-  for (i = 0; i < tools.length; i += 1) {
-    if (String(tools[i].name || '').indexOf('pebble_timeline_') === 0) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-function buildToolGuidance(toolDefinitions, maxToolCalls) {
-  var text;
-
-  if (!toolDefinitions.length || maxToolCalls <= 0) {
-    return '';
-  }
-
-  text = '\n\nPhone-side tools are available.' +
-    '\nOnly phone-side tools listed here are enabled in app settings.' +
-    '\nYou may use at most ' + maxToolCalls + ' tool call(s) total for this request.';
-
-  if (hasTimelineTools(toolDefinitions) || toolDefinitions[0].timelineInScript) {
-    text += '\nTimeline tool rules:' +
-      '\n- For reminder requests or phrases like "remind me", call pebble_timeline_create_reminder.' +
-      '\n- This creates a scheduled Pebble Timeline reminder notification attached to a pin, not an OS/system alarm. For an alarm request, explain this limitation and offer the Timeline reminder as the available alternative; never claim a system alarm was set.' +
-      '\n- Set reminderTime for an exact notification time, remindMinutesBefore for relative timing (0 means pin time), or omit both to use time.' +
-      '\n- For events without a scheduled reminder, call pebble_timeline_create_pin.' +
-      '\n- Creation tools always make new pins with generated ids; never supply an id when creating.' +
-      '\n- To change an existing pin, first call pebble_timeline_list_pins and use a listed id with pebble_timeline_edit_pin. Only supplied fields change; other fields stay as stored.' +
-      '\n- Empty string clears supported optional text fields; integer and enum fields cannot be cleared with empty string. Use clearReminder:true to remove scheduled alerts.' +
-      '\n- Do not say a reminder, event, or pin was created, updated, or deleted unless the timeline tool result succeeded. Local acceptance does not confirm watch delivery.' +
-      '\n- After a successful timeline tool result, include the title/time when known and the returned pin id.' +
-      '\n- If title, time, or target pin is ambiguous, ask one concise clarification instead of calling a tool.';
-  }
-
-  return text;
-}
-
 function buildToolInstructions(toolDefinitions, maxToolCalls, nativeTools) {
-  var text = buildToolGuidance(toolDefinitions, maxToolCalls);
-  var i;
-
-  if (!text || nativeTools) {
-    return text;
-  }
-
-  text += '\nIf a tool is needed, respond with only JSON in this exact shape:' +
-    '\n{"tool_calls":[{"id":"call_1","name":"tool_name","arguments":{}}]}' +
-    '\nDo not include markdown, explanation, or final answer with tool call JSON. After tool results are provided, answer the user normally or request more tools with the same JSON shape.';
-
-  text += '\nAvailable tools:';
-
-  for (i = 0; i < toolDefinitions.length; i += 1) {
-    text += '\n- ' + toolDefinitions[i].name + ': ' + toolDefinitions[i].description + '\n  Parameters JSON Schema: ' + common.safeJson(toolDefinitions[i].parameters);
-  }
-
-  text += '\nCurrent phone date/time: ' + formatDateTime(new Date()) + '.';
-
-  return text;
+  return modelRequest.buildToolInstructions(toolDefinitions, maxToolCalls, nativeTools);
 }
 
 function buildSystemPrompt(settings, toolInstructions) {
-  var standard = common.DEFAULT_SETTINGS.SystemPrompt;
-  var clock = 'The current date-time is $DATETIME.';
-  var instructions = standard.replace(clock, '').trim();
-  if (settings.SystemPrompt === standard || settings.SystemPrompt === clock + ' ' + instructions) {
-    return instructions + (toolInstructions || '') +
-      (toolInstructions && toolInstructions.indexOf('\nCurrent phone date/time: ') >= 0 ? '' :
-        '\n' + expandSystemPromptVariables(clock));
-  }
-  var prompt = expandSystemPromptVariables(settings.SystemPrompt);
-  return prompt + (toolInstructions || '');
+  return modelRequest.buildSystemPrompt(settings, toolInstructions);
 }
 
-function endpointProtocol(settings) {
-  var path;
-  var suffix;
-
-  if (settings && settings.ApiMode === 'chat-completions') {
-    return 'chat';
+// Known gateways may echo request headers in error bodies. Return safe classifications.
+function describeProviderHttpError(status, body, gatewayDomain, hasHeaders) {
+  var http = '';
+  try { http = String(body || ''); } catch (e) {}
+  if (gatewayDomain || /cloudflare access/i.test(http)) {
+    return 'Cloudflare Access rejected request. Check service token headers and policy.';
   }
-  if (settings && settings.ApiMode === 'responses') {
-    return 'responses';
+  if ((status === 401 || status === 403) && /llama-swap|invalid or missing api key/i.test(http)) {
+    return 'Provider rejected API Key. Check provider settings.';
   }
-  if (settings && settings.ApiMode === 'messages') {
-    return 'messages';
-  }
-
-  path = String((settings && settings.Endpoint) || '').toLowerCase();
-  if (/^[a-z][a-z0-9+.-]*:\/\//.test(path)) {
-    path = path.replace(/^[a-z][a-z0-9+.-]*:\/\/[^\/]*/, '');
-  }
-  path = path.split('#')[0].split('?')[0];
-  while (path.length > 1 && path.charAt(path.length - 1) === '/') {
-    path = path.substring(0, path.length - 1);
-  }
-
-  suffix = '/chat/completions';
-  if (path.length >= suffix.length && path.substring(path.length - suffix.length) === suffix) {
-    return 'chat';
-  }
-  suffix = '/messages';
-  if (path.length >= suffix.length && path.substring(path.length - suffix.length) === suffix) {
-    return 'messages';
-  }
-
-  return 'responses';
-}
-
-function internalProtocolFromCacheName(name) {
-  if (!CACHE_PROTOCOL_NAMES[name]) {
-    return '';
-  }
-  return name === 'chat-completions' ? 'chat' : name;
-}
-
-function cacheProtocolNameFromInternal(protocol) {
-  return protocol === 'chat' ? 'chat-completions' : protocol;
-}
-
-function isExplicitApiMode(settings) {
-  var mode = String((settings && settings.ApiMode) || '');
-  return mode === 'responses' || mode === 'chat-completions' || mode === 'messages';
-}
-
-function analyzeConfiguredEndpoint(endpoint) {
-  var raw = String(endpoint === undefined || endpoint === null ? '' : endpoint);
-  var queryIndex = raw.indexOf('?');
-  var hashIndex = raw.indexOf('#');
-  var cutIndex;
-  var main;
-  var tail;
-  var schemeMatch;
-  var rest;
-  var slashIndex;
-  var authority;
-  var path;
-  var trailingSlashes;
-  var trimmedPath;
-  var loweredPath;
-  var suffixes = [
-    ['responses', '/responses'],
-    ['chat', '/chat/completions'],
-    ['messages', '/messages']
-  ];
-  var i;
-  var entry;
-  var offset;
-
-  if (queryIndex === -1 && hashIndex === -1) {
-    main = raw;
-    tail = '';
-  } else {
-    if (queryIndex === -1) {
-      cutIndex = hashIndex;
-    } else if (hashIndex === -1) {
-      cutIndex = queryIndex;
-    } else {
-      cutIndex = queryIndex < hashIndex ? queryIndex : hashIndex;
-    }
-    main = raw.substring(0, cutIndex);
-    tail = raw.substring(cutIndex);
-  }
-
-  schemeMatch = /^[A-Za-z][A-Za-z0-9+\-.]*:\/\//.exec(main);
-  if (!schemeMatch) {
-    return null;
-  }
-
-  rest = main.substring(schemeMatch[0].length);
-  slashIndex = rest.indexOf('/');
-  if (slashIndex === -1) {
-    authority = rest;
-    path = '';
-  } else {
-    authority = rest.substring(0, slashIndex);
-    path = rest.substring(slashIndex);
-  }
-  if (!authority) {
-    return null;
-  }
-
-  trailingSlashes = 0;
-  while (path.length - trailingSlashes > 0 && path.charAt(path.length - 1 - trailingSlashes) === '/') {
-    trailingSlashes += 1;
-  }
-  trimmedPath = path.substring(0, path.length - trailingSlashes);
-  loweredPath = trimmedPath.toLowerCase();
-
-  for (i = 0; i < suffixes.length; i += 1) {
-    entry = suffixes[i];
-    offset = loweredPath.length - entry[1].length;
-    if (offset >= 0 && loweredPath.substring(offset) === entry[1]) {
-      return {
-        protocol: entry[0],
-        root: main.substring(0, main.length - trailingSlashes - entry[1].length),
-        tail: tail
-      };
-    }
-  }
-
-  return null;
-}
-
-function shallowCopySettings(source) {
-  var copy = {};
-  var key;
-
-  source = source || {};
-  for (key in source) {
-    if (Object.prototype.hasOwnProperty.call(source, key)) {
-      copy[key] = source[key];
-    }
-  }
-
-  return copy;
-}
-
-function buildEndpointPlan(settings) {
-  var plan = {
-    rotationActive: false,
-    originalEndpoint: String((settings && settings.Endpoint) || ''),
-    candidates: []
-  };
-  var info;
-  var order;
-  var seen;
-  var rememberedRaw;
-  var remembered;
-  var i;
-  var protocol;
-
-  function pushCandidate(protocolName, url) {
-    var attemptSettings = shallowCopySettings(settings);
-    attemptSettings.Endpoint = url;
-    plan.candidates.push({ protocol: protocolName, settings: attemptSettings });
-  }
-
-  function addProtocol(protocolName) {
-    if (!seen[protocolName]) {
-      seen[protocolName] = true;
-      order.push(protocolName);
-    }
-  }
-
-  if (!settings || !settings.Endpoint) {
-    pushCandidate(endpointProtocol(settings), '');
-    return plan;
-  }
-
-  info = analyzeConfiguredEndpoint(settings.Endpoint);
-  if (!info || isExplicitApiMode(settings)) {
-    pushCandidate(endpointProtocol(settings), settings.Endpoint);
-    return plan;
-  }
-
-  plan.rotationActive = true;
-  seen = {};
-  order = [];
-
-  rememberedRaw = endpointCache.get(settings.Endpoint, settings.Model);
-  remembered = internalProtocolFromCacheName(String(rememberedRaw));
-  if (!remembered) {
-    addProtocol(info.protocol);
-  } else {
-    addProtocol(remembered);
-  }
-  for (i = 0; i < CANDIDATE_PROTOCOL_ORDER.length; i += 1) {
-    addProtocol(CANDIDATE_PROTOCOL_ORDER[i]);
-  }
-
-  for (i = 0; i < order.length; i += 1) {
-    protocol = order[i];
-    if (protocol === info.protocol) {
-      pushCandidate(protocol, settings.Endpoint);
-    } else {
-      pushCandidate(protocol, info.root + CANONICAL_SUFFIX_BY_PROTOCOL[protocol] + info.tail);
-    }
-  }
-
-  return plan;
-}
-
-function isChatEndpoint(settings) {
-  return endpointProtocol(settings) === 'chat';
-}
-
-function isMessagesEndpoint(settings) {
-  return endpointProtocol(settings) === 'messages';
-}
-
-function endpointHost(settings) {
-  var endpoint = String((settings && settings.Endpoint) || '');
-  var match;
-
-  try {
-    match = endpoint.match(/^https?:\/\/([^\/]+)/i);
-    return match ? match[1].toLowerCase() : '';
-  } catch (e) {
-    return '';
-  }
-}
-
-function isOpenAiResponsesEndpoint(settings) {
-  if (endpointProtocol(settings) !== 'responses') {
-    return false;
-  }
-  return endpointHost(settings) === 'api.openai.com';
+  return hasHeaders ? 'Check provider settings and access.' : http.substring(0, 250);
 }
 
 function shouldRequestReasoningSummary(settings, options) {
@@ -420,7 +103,7 @@ function copyRequestOptions(options) {
   return result;
 }
 
-function buildConversation(settings, userText, toolInstructions, history) {
+function buildConversation(settings, userText, toolInstructions, history, wav) {
   var conversation = [
     { role: 'system', content: buildSystemPrompt(settings, toolInstructions) }
   ];
@@ -431,29 +114,16 @@ function buildConversation(settings, userText, toolInstructions, history) {
     conversation.push(history[i]);
   }
 
-  conversation.push({ role: 'user', content: userText });
+  conversation.push({ role: 'user', content: wav ? [
+    { type: 'input_audio', input_audio: { data: wav, format: 'wav' } }
+  ] : userText });
   return conversation;
 }
 
-function historyTotalChars(history) {
-  var total = 0;
-  var i;
-
-  for (i = 0; i < history.length; i += 1) {
-    total += String((history[i] && history[i].content) || '').length;
-  }
-
-  return total;
-}
+var conversation = require('./conversation');
 
 function trimHistoryByCountAndChars(history) {
-  while (history.length > common.MAX_CHAT_HISTORY_MESSAGES) {
-    history.splice(0, 2);
-  }
-
-  while (history.length >= 2 && historyTotalChars(history) > common.MAX_CHAT_HISTORY_TOTAL_CHARS) {
-    history.splice(0, 2);
-  }
+  return conversation.trimHistoryByCountAndChars(history);
 }
 
 function appendChatTurn(history, userText, assistantText) {
@@ -470,38 +140,26 @@ function appendChatTurn(history, userText, assistantText) {
 }
 
 function copyChatHistory(messages) {
-  var result = [];
-  var i;
-  var message;
-
-  messages = messages || [];
-  for (i = 0; i < messages.length; i += 1) {
-    message = messages[i] || {};
-    if (message.role !== 'user' && message.role !== 'assistant') {
-      continue;
-    }
-    result.push({
-      role: message.role,
-      content: common.truncate(message.content || '', common.MAX_CHAT_HISTORY_MESSAGE_CHARS)
-    });
-  }
-
-  trimHistoryByCountAndChars(result);
-
-  return result;
+  return conversation.copyChatHistory(messages);
 }
 
 function rememberChatTurn(settings, userText, assistantText) {
   var saved;
-  var answerOnly = stripThinkingWrapper(assistantText);
+  var modelResponse = require('./model_response');
+  var answerOnly = modelResponse.storableAssistantText(stripThinkingWrapper(assistantText));
+  var user = String(userText || '');
 
-  appendChatTurn(s_chat_history, userText, answerOnly);
+  if (!common.trim(user) || !answerOnly) {
+    return;
+  }
+
+  appendChatTurn(s_chat_history, user, answerOnly);
 
   if (!settings.PreserveChats) {
     return;
   }
 
-  appendChatTurn(s_saved_chat_history, userText, answerOnly);
+  appendChatTurn(s_saved_chat_history, user, answerOnly);
   saved = chatStore.saveChatHistory(s_active_chat_id, s_saved_chat_history);
   if (saved) {
     s_active_chat_id = saved.id;
@@ -565,176 +223,8 @@ function isCurrentCompletion(context) {
     watch.isCurrentRequest(context.requestId);
 }
 
-function cloneJsonValue(value) {
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch (e) {
-    return null;
-  }
-}
-
-function addRetryCapsuleBytes(state, amount) {
-  if (amount < 0 || state.bytes + amount > MAX_RETRY_CAPSULE_BYTES) {
-    return false;
-  }
-  state.bytes += amount;
-  return true;
-}
-
-function addRetryCapsuleString(state, value) {
-  var i;
-  var code;
-  var next;
-
-  if (typeof value !== 'string' || value.length > MAX_RETRY_CAPSULE_BYTES ||
-      !addRetryCapsuleBytes(state, 2)) {
-    return false;
-  }
-  for (i = 0; i < value.length; i += 1) {
-    code = value.charCodeAt(i);
-    if (code === 0x22 || code === 0x5c) {
-      if (!addRetryCapsuleBytes(state, 2)) { return false; }
-    } else if (code < 0x20) {
-      if (!addRetryCapsuleBytes(state,
-          code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d ? 2 : 6)) {
-        return false;
-      }
-    } else if (code <= 0x7f) {
-      if (!addRetryCapsuleBytes(state, 1)) { return false; }
-    } else if (code <= 0x7ff) {
-      if (!addRetryCapsuleBytes(state, 2)) { return false; }
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        if (!addRetryCapsuleBytes(state, 4)) { return false; }
-        i += 1;
-      } else if (!addRetryCapsuleBytes(state, 6)) {
-        return false;
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      if (!addRetryCapsuleBytes(state, 6)) { return false; }
-    } else if (!addRetryCapsuleBytes(state, 3)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function cloneBoundedRetryValue(value, state, depth) {
-  var type;
-  var result;
-  var key;
-  var child;
-  var count = 0;
-  var separator = false;
-  var i;
-  var numberText;
-
-  if (depth > MAX_RETRY_CAPSULE_DEPTH || state.nodes >= MAX_RETRY_CAPSULE_NODES) {
-    return undefined;
-  }
-  state.nodes += 1;
-  if (value === null) {
-    return addRetryCapsuleBytes(state, 4) ? null : undefined;
-  }
-
-  type = typeof value;
-  if (type === 'string') {
-    return addRetryCapsuleString(state, value) ? value : undefined;
-  }
-  if (type === 'boolean') {
-    return addRetryCapsuleBytes(state, value ? 4 : 5) ? value : undefined;
-  }
-  if (type === 'number') {
-    if (!isFinite(value)) { return undefined; }
-    numberText = String(value);
-    return addRetryCapsuleBytes(state, numberText.length) ? value : undefined;
-  }
-  if (type !== 'object') {
-    return undefined;
-  }
-
-  if (Object.prototype.toString.call(value) === '[object Array]') {
-    if (value.length > MAX_RETRY_CAPSULE_NODES - state.nodes ||
-        !addRetryCapsuleBytes(state, 1)) {
-      return undefined;
-    }
-    result = [];
-    for (i = 0; i < value.length; i += 1) {
-      if (!Object.prototype.hasOwnProperty.call(value, i) ||
-          (i > 0 && !addRetryCapsuleBytes(state, 1))) {
-        return undefined;
-      }
-      child = cloneBoundedRetryValue(value[i], state, depth + 1);
-      if (child === undefined) { return undefined; }
-      result.push(child);
-    }
-    return addRetryCapsuleBytes(state, 1) ? result : undefined;
-  }
-  if (Object.prototype.toString.call(value) !== '[object Object]' ||
-      !addRetryCapsuleBytes(state, 1)) {
-    return undefined;
-  }
-
-  result = Object.create(null);
-  for (key in value) {
-    count += 1;
-    if (count > MAX_RETRY_CAPSULE_NODES || state.nodes >= MAX_RETRY_CAPSULE_NODES) {
-      return undefined;
-    }
-    if (!Object.prototype.hasOwnProperty.call(value, key)) {
-      continue;
-    }
-    if ((separator && !addRetryCapsuleBytes(state, 1)) ||
-        !addRetryCapsuleString(state, key) || !addRetryCapsuleBytes(state, 1)) {
-      return undefined;
-    }
-    child = cloneBoundedRetryValue(value[key], state, depth + 1);
-    if (child === undefined) { return undefined; }
-    result[key] = child;
-    separator = true;
-  }
-  return addRetryCapsuleBytes(state, 1) ? result : undefined;
-}
-
 function cloneBoundedRetryCapsule(capsule) {
-  var state = { bytes: 0, nodes: 0 };
-  var copy = cloneBoundedRetryValue(capsule, state, 0);
-  var serialized;
-  var bytes = 0;
-  var i;
-  var code;
-  var next;
-
-  if (copy === undefined) {
-    return null;
-  }
-  try {
-    serialized = JSON.stringify(copy);
-  } catch (e) {
-    return null;
-  }
-  if (typeof serialized !== 'string' || serialized.length > MAX_RETRY_CAPSULE_BYTES) {
-    return null;
-  }
-  for (i = 0; i < serialized.length; i += 1) {
-    code = serialized.charCodeAt(i);
-    if (code <= 0x7f) {
-      bytes += 1;
-    } else if (code <= 0x7ff) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < serialized.length &&
-        (next = serialized.charCodeAt(i + 1)) >= 0xdc00 && next <= 0xdfff) {
-      bytes += 4;
-      i += 1;
-    } else {
-      bytes += 3;
-    }
-    if (bytes > MAX_RETRY_CAPSULE_BYTES) {
-      return null;
-    }
-  }
-  return copy;
+  return retryState.cloneBoundedRetryCapsule(capsule);
 }
 
 function storeRetryCapsule(capsule) {
@@ -751,6 +241,7 @@ function storeRetryCapsule(capsule) {
 }
 
 function rememberModelFailure(context) {
+  if (context.audio) { s_retry_capsule = null; return false; }
   var state = context && context.retryState;
 
   if (!state) {
@@ -773,6 +264,7 @@ function rememberModelFailure(context) {
 }
 
 function rememberBeforeToolsFailure(context) {
+  if (context.audio) { return false; }
   return storeRetryCapsule({
     requestId: context.requestId,
     generation: context.generation,
@@ -783,6 +275,7 @@ function rememberBeforeToolsFailure(context) {
 }
 
 function rememberSetupFailure(context) {
+  if (context.audio) { return false; }
   return storeRetryCapsule({
     requestId: context.requestId,
     generation: context.generation,
@@ -807,7 +300,7 @@ function rememberDeliveryFailure(context, settings, userText, text, answerText) 
 function setModelRetryState(context, settings, conversation, mode, thinkingTrace,
                             baseConversation) {
   context.retryState = {
-    settings: settings,
+    settings: retryState.buildFinalOnlySettings(settings),
     conversation: conversation,
     baseConversation: baseConversation || null,
     mode: mode,
@@ -816,13 +309,20 @@ function setModelRetryState(context, settings, conversation, mode, thinkingTrace
   };
 }
 
-function sendCompletionResponse(context, settings, userText, text) {
+function deliverCompletionResponse(context, settings, userText, text, onDelivered) {
   watch.sendResponse(context.requestId, settings, text, function(sendError) {
-    if (!sendError && isCurrentCompletion(context)) {
+    var current = isCurrentCompletion(context);
+    var deliveryError = sendError || null;
+    if (!sendError && current) {
       s_retry_capsule = null;
       rememberChatTurn(settings, userText, text);
+    } else if (!sendError) {
+      deliveryError = new Error('Stale request');
     }
     finishCompletionContext(context);
+    if (onDelivered) {
+      onDelivered(deliveryError);
+    }
   }, function(sendError, preparedText) {
     if (!sendError || !isCurrentCompletion(context)) {
       return false;
@@ -831,10 +331,174 @@ function sendCompletionResponse(context, settings, userText, text) {
   });
 }
 
+function audioSpeechProvider(settings) {
+  return require('./speech').audioSpeechProvider(settings);
+}
+
+function customTtsProvider(settings) {
+  return require('./speech').customTtsProvider(settings);
+}
+
+function requestSpeechAudio(context, provider, text, callback) {
+  return require('./speech').requestSpeechAudio(context, provider, text, callback, {
+    watch: watch,
+    isCurrent: function() {
+      return !!context && context.generation === s_conversation_generation &&
+        watch.isCurrentRequest(context.requestId);
+    }
+  });
+}
+
+function sendCompletionResponse(context, settings, userText, text) {
+  var liveSettings = common.loadSettings();
+  var speechState = {
+    delivered: false,
+    failed: false,
+    pendingBytes: null,
+    sent: false,
+    handle: null
+  };
+  var speechKind = '';
+  var spokenText;
+
+  function stillCurrentForSpeech() {
+    return !!context && context.generation === s_conversation_generation &&
+      watch.isCurrentRequest(context.requestId);
+  }
+
+  function sameSetting(left, right) {
+    var a = left === undefined || left === null ? '' : String(left);
+    var b = right === undefined || right === null ? '' : String(right);
+    return a === b;
+  }
+
+  function customTtsStillAllowed() {
+    var current = common.loadSettings();
+    if (!settings || !current || !settings.CustomTts || !current.CustomTts) {
+      return false;
+    }
+    return sameSetting(settings.TtsProviderId, current.TtsProviderId) &&
+      sameSetting(settings.TtsEndpoint, current.TtsEndpoint) &&
+      sameSetting(settings.TtsModel, current.TtsModel) &&
+      sameSetting(settings.TtsApiKey, current.TtsApiKey) &&
+      sameSetting(settings.TtsHeadersJson, current.TtsHeadersJson);
+  }
+
+  function sendSpeechBytes(bytes) {
+    if (!bytes || speechState.sent || speechState.failed || !speechState.delivered ||
+        !stillCurrentForSpeech()) {
+      return;
+    }
+    if (speechKind === 'custom' && !customTtsStillAllowed()) {
+      return;
+    }
+    speechState.sent = true;
+    if (typeof watch.sendAudioReady === 'function') {
+      watch.sendAudioReady(context.requestId, bytes);
+    }
+  }
+
+  function startSpeech() {
+    var speechProvider;
+    var handle;
+    if (!speechKind || speechState.failed || speechState.handle) {
+      return;
+    }
+    if (speechKind === 'custom' && !customTtsStillAllowed()) {
+      return;
+    }
+    try {
+      speechProvider = speechKind === 'audio' ?
+        audioSpeechProvider(settings) : customTtsProvider(settings);
+    } catch (e) {
+      common.logDebug('speech setup failed');
+      return;
+    }
+    try {
+      handle = requestSpeechAudio(context, speechProvider, spokenText, function(bytes) {
+        speechState.handle = null;
+        if (!bytes || !stillCurrentForSpeech() || speechState.failed || speechState.sent) {
+          return;
+        }
+        if (speechKind === 'custom' && !customTtsStillAllowed()) {
+          return;
+        }
+        if (!speechState.delivered) {
+          speechState.pendingBytes = bytes;
+          return;
+        }
+        sendSpeechBytes(bytes);
+      });
+      speechState.handle = handle && typeof handle.isSettled === 'function' &&
+        handle.isSettled() ? null : handle;
+    } catch (e) {
+      common.logDebug('speech request failed');
+    }
+  }
+
+  if (context.replyAudio && liveSettings.SpokenReplies) {
+    watch.setAudioReply(context.requestId, context.replyAudio);
+    deliverCompletionResponse(context, settings, userText, text);
+    return;
+  }
+
+  spokenText = stripThinkingWrapper(text);
+  if (context.audio && liveSettings.SpokenReplies && !context.speechAttempted) {
+    context.speechAttempted = true;
+    if (common.trim(spokenText)) {
+      speechKind = 'audio';
+    }
+  } else if (customTtsStillAllowed() && !context.speechAttempted) {
+    context.speechAttempted = true;
+    if (common.trim(spokenText)) {
+      speechKind = 'custom';
+    }
+  }
+
+  deliverCompletionResponse(context, settings, userText, text, function(sendError) {
+    if (sendError) {
+      speechState.failed = true;
+      speechState.pendingBytes = null;
+      if (speechState.handle && typeof speechState.handle.cancel === 'function') {
+        speechState.handle.cancel();
+      }
+      speechState.handle = null;
+      return;
+    }
+    if (!stillCurrentForSpeech()) {
+      speechState.failed = true;
+      speechState.pendingBytes = null;
+      return;
+    }
+    speechState.delivered = true;
+    if (speechState.handle && typeof speechState.handle.reattach === 'function') {
+      speechState.handle.reattach();
+    }
+    if (speechState.pendingBytes) {
+      var bytes = speechState.pendingBytes;
+      speechState.pendingBytes = null;
+      sendSpeechBytes(bytes);
+    }
+  });
+
+  startSpeech();
+}
+
 function finishCompletionContext(context) {
   clearCompletionTimers(context);
   if (s_active_completion !== context) {
     return;
+  }
+  if (context.metrics) {
+    var metrics = context.metrics;
+    common.logDebug('performance request=' + context.requestId +
+      ' protocol=' + (metrics.protocol || 'none') +
+      ' toolMode=' + (context.retryState && context.retryState.mode || 'none') +
+      ' rounds=' + metrics.rounds +
+      ' inputTokens=' + (metrics.input === null ? 'unknown' : metrics.input) +
+      ' outputTokens=' + (metrics.output === null ? 'unknown' : metrics.output) +
+      ' discoveryMs=' + metrics.discoveryMs +
+      ' outcome=' + (context.failed ? 'error' : 'completed'));
   }
   s_active_completion = null;
   watch.finishRequestLifecycle(context.requestId);
@@ -846,6 +510,7 @@ function failCompletionContext(context, message) {
   if (!isCurrentCompletion(context)) {
     return;
   }
+  context.failed = true;
   if (context.retryKind === 'setup') {
     rememberSetupFailure(context);
   } else if (context.retryKind === 'before-tools') {
@@ -869,6 +534,7 @@ function invalidateConversationGeneration() {
   s_conversation_generation += 1;
   s_retry_capsule = null;
   s_active_completion = null;
+  require('./speech').cancelActive();
   if (context) {
     clearCompletionTimers(context);
     cancelPendingDiscovery(context);
@@ -876,12 +542,19 @@ function invalidateConversationGeneration() {
   }
 }
 
-function resetChatHistory() {
+function resetChatHistory(reason) {
+  var interrupted = reason === 'provider-change' && isCurrentCompletion(s_active_completion) ?
+    s_active_completion : null;
+  var cancelTools = interrupted && !interrupted.discoveryPending;
   invalidateConversationGeneration();
+  if (cancelTools && tools.cancelMcpRequest) { tools.cancelMcpRequest(interrupted.requestId); }
   s_chat_history = [];
   s_saved_chat_history = [];
   s_active_chat_id = null;
   opencodeSession.rotateConversationSessionId();
+  if (interrupted) {
+    watch.sendProviderChangeError(interrupted.requestId);
+  }
 }
 
 function listSavedChats() {
@@ -928,238 +601,8 @@ function deleteAllSavedChats() {
   return true;
 }
 
-function normalizeToolParameters(parameters) {
-  if (!parameters || typeof parameters !== 'object') {
-    return { type: 'object', properties: {} };
-  }
-
-  if (!parameters.type) {
-    parameters.type = 'object';
-  }
-  if (parameters.type === 'object' && !parameters.properties) {
-    parameters.properties = {};
-  }
-
-  return parameters;
-}
-
-function buildNativeTools(toolDefinitions, protocol) {
-  var result = [];
-  var i;
-  var tool;
-  var definition;
-
-  for (i = 0; i < toolDefinitions.length; i += 1) {
-    tool = toolDefinitions[i] || {};
-    definition = {
-      name: tool.name,
-      description: tool.description || 'Phone-side tool',
-      parameters: normalizeToolParameters(tool.parameters)
-    };
-
-    if (protocol === 'chat') {
-      result.push({
-        type: 'function',
-        function: definition
-      });
-    } else if (protocol === 'messages') {
-      result.push({
-        name: definition.name,
-        description: definition.description,
-        input_schema: definition.parameters
-      });
-    } else {
-      result.push({
-        type: 'function',
-        name: definition.name,
-        description: definition.description,
-        parameters: definition.parameters
-      });
-    }
-  }
-
-  return result;
-}
-
-function buildReasoningObject(settings, options) {
-  var reasoning = {};
-  var effort;
-
-  if (shouldRequestReasoningSummary(settings, options)) {
-    reasoning.summary = 'auto';
-  }
-
-  effort = common.REASONING_EFFORTS && common.REASONING_EFFORTS.hasOwnProperty(settings.ReasoningEffort)
-    ? common.REASONING_EFFORTS[settings.ReasoningEffort]
-    : '';
-  if (effort) {
-    reasoning.effort = effort;
-  }
-
-  return Object.keys(reasoning).length ? reasoning : null;
-}
-
-function responsesTextFromContent(content) {
-  var text = '';
-  var i;
-
-  if (typeof content === 'string') {
-    return content;
-  }
-  if (!content || !content.length) {
-    return '';
-  }
-  for (i = 0; i < content.length; i += 1) {
-    if (content[i] && typeof content[i].text === 'string') {
-      text += content[i].text;
-    } else if (typeof content[i] === 'string') {
-      text += content[i];
-    }
-  }
-  return text;
-}
-
-function extractSystemPrompt(conversation) {
-  if (conversation.length && conversation[0] && conversation[0].role === 'system') {
-    return responsesTextFromContent(conversation[0].content);
-  }
-
-  return '';
-}
-
-function toResponsesInput(conversation) {
-  var input = [];
-  var i;
-  var item;
-  var j;
-  var part;
-  var content;
-
-  for (i = 0; i < conversation.length; i += 1) {
-    item = conversation[i] || {};
-    if (item.type) {
-      input.push(item);
-      continue;
-    }
-    if (item.role !== 'system' && item.role !== 'developer' && item.role !== 'user' && item.role !== 'assistant') {
-      continue;
-    }
-    if (typeof item.content === 'string') {
-      content = [{ type: item.role === 'assistant' ? 'output_text' : 'input_text', text: item.content }];
-      input.push({ role: item.role, content: content });
-      continue;
-    }
-    if (item.content && item.content.length) {
-      content = [];
-      for (j = 0; j < item.content.length; j += 1) {
-        part = item.content[j] || {};
-        if (part.type === 'text') {
-          content.push({ type: item.role === 'assistant' ? 'output_text' : 'input_text', text: String(part.text || '') });
-        } else {
-          content.push(part);
-        }
-      }
-      input.push({ role: item.role, content: content });
-      continue;
-    }
-    content = [{ type: item.role === 'assistant' ? 'output_text' : 'input_text', text: '' }];
-    input.push({ role: item.role, content: content });
-  }
-
-  return input;
-}
-
-function collectRoleTurns(conversation) {
-  var turns = [];
-  var i;
-
-  for (i = 0; i < conversation.length; i += 1) {
-    if (conversation[i] && (conversation[i].role === 'user' || conversation[i].role === 'assistant')) {
-      turns.push(conversation[i]);
-    }
-  }
-
-  return turns;
-}
-
-function buildMessagesMaxTokens(settings) {
-  if (settings.MaxOutputTokens && settings.MaxOutputTokens > 0) {
-    return settings.MaxOutputTokens;
-  }
-
-  return DEFAULT_MESSAGES_MAX_TOKENS;
-}
-
 function buildBody(settings, conversation, options) {
-  var chatMode = isChatEndpoint(settings);
-  var protocol = endpointProtocol(settings);
-  var body;
-  var reasoning;
-  var tools;
-
-  options = options || {};
-
-  if (chatMode) {
-    body = {
-      model: settings.Model,
-      messages: conversation
-    };
-    if (options.nativeTools && options.toolDefinitions && options.toolDefinitions.length) {
-      body.tools = buildNativeTools(options.toolDefinitions, 'chat');
-    }
-    if (settings.MaxOutputTokens && settings.MaxOutputTokens > 0) {
-      body.max_completion_tokens = settings.MaxOutputTokens;
-    }
-    return body;
-  }
-
-  if (protocol === 'messages') {
-    body = {
-      model: settings.Model,
-      max_tokens: buildMessagesMaxTokens(settings),
-      system: extractSystemPrompt(conversation),
-      messages: collectRoleTurns(conversation)
-    };
-    if (options.nativeTools && options.toolDefinitions && options.toolDefinitions.length) {
-      body.tools = buildNativeTools(options.toolDefinitions, 'messages');
-    }
-    return body;
-  }
-
-  body = {
-    model: settings.Model,
-    input: toResponsesInput(conversation)
-  };
-
-  reasoning = buildReasoningObject(settings, options);
-  if (reasoning) {
-    body.reasoning = reasoning;
-    if (isOpenAiResponsesEndpoint(settings)) {
-      reasoning.encrypted_content = 'auto';
-    }
-  }
-
-  tools = [];
-  if (options.nativeTools && options.toolDefinitions && options.toolDefinitions.length) {
-    tools = buildNativeTools(options.toolDefinitions, 'responses');
-  }
-  if (tools.length) {
-    body.tools = tools;
-  }
-
-  if (settings.MaxOutputTokens && settings.MaxOutputTokens > 0) {
-    body.max_output_tokens = settings.MaxOutputTokens;
-  }
-
-  if (isOpenAiResponsesEndpoint(settings)) {
-    body.store = false;
-  }
-
-  return body;
-}
-
-function isTransientHttpStatus(status) {
-  return status === 408 || status === 429 || (status >= 500 && status < 600);
+  return modelRequest.buildBody(settings, conversation, options);
 }
 
 function parseRetryAfterMs(request) {
@@ -1197,11 +640,11 @@ function requestModel(settings, conversation, requestId, options, callback) {
   options = options || {};
 
   var done = false;
-  var reasoningSummarySkipped = false;
-  var transientRetried = false;
-  var streamRetried = false;
   var plan = buildEndpointPlan(settings);
   var completionContext = s_active_completion && s_active_completion.requestId === requestId ? s_active_completion : null;
+  var candidateStates = [];
+  var retryCount = 0;
+  var baseRequestOptions = copyRequestOptions(options);
 
   function finishOnce(error, json, meta) {
     if (done) {
@@ -1217,42 +660,152 @@ function requestModel(settings, conversation, requestId, options, callback) {
     callback(error, json, meta);
   }
 
-  function scheduleTransientRetry(runAttempt, delayMs) {
-    transientRetried = true;
-    scheduleCompletionTimer(completionContext, function() {
-      if (done) {
-        return;
-      }
-      runAttempt();
-    }, delayMs);
+  function getState(index) {
+    if (!candidateStates[index]) {
+      candidateStates[index] = {
+        transientRetried: false,
+        streamRetried: false,
+        reasoningSummarySkipped: false,
+        reasoningEffortSkipped: false,
+        contextReduced: false,
+        maxTokensFallback: false
+      };
+    }
+    return candidateStates[index];
   }
 
-  function attempt(candidateIndex, skipReasoningSummary) {
+  function logPerformance(status, json, requestBytes, responseBytes, started) {
+    var usage;
+    var metrics;
+    if (!settings.PerformanceDiagnostics) {
+      return;
+    }
+    usage = modelTransport.extractUsage(json);
+    metrics = {
+      modelMs: Date.now() - started,
+      status: status,
+      finish: json ? modelTransport.extractFinishReason(json) : 'error',
+      bytes: requestBytes,
+      responseBytes: responseBytes,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cachedTokens: usage.cachedTokens,
+      retries: retryCount
+    };
+    common.logDebug(modelTransport.formatMetrics(metrics));
+    if (completionContext && completionContext.metrics) {
+      completionContext.metrics.bytes = requestBytes;
+      completionContext.metrics.responseBytes = responseBytes;
+      completionContext.metrics.finish = modelTransport.sanitizeFinishReason(metrics.finish);
+      completionContext.metrics.retries = retryCount;
+    }
+  }
+
+  function makeErrorMeta(status, body, sentNativeTools, protocol) {
+    var meta = {};
+    if (typeof status === 'number' && status > 0) {
+      meta.status = status;
+    }
+    if (protocol) {
+      meta.protocol = protocol;
+    }
+    meta.nativeUnsupported = modelTransport.isToolsUnsupportedError(status, body, sentNativeTools);
+    return meta;
+  }
+
+  function attempt(candidateIndex) {
     var candidate = plan.candidates[candidateIndex];
     var attemptSettings = candidate.settings;
-    var request = new XMLHttpRequest();
-    var requestOptions = copyRequestOptions(options);
+    var state = getState(candidateIndex);
+    var request;
+    var baseOptions;
+    var fitFunction;
+    var fitted;
+    var activeConversation = conversation;
+    var attemptOptions;
     var includeReasoningSummary;
+    var started;
+    var payload;
+    var stream = null;
+    var receivedProgress = false;
+    var requestBytes;
     var body;
+    var headers;
+    var sentNativeTools;
+    var sentReasoningSummary;
+    var sentReasoningEffort;
+    var streamEligible;
 
     if (!isCurrentCompletion(completionContext)) {
       return;
     }
 
-    if (skipReasoningSummary) {
-      requestOptions.skipReasoningSummary = true;
+    request = new XMLHttpRequest();
+    baseOptions = copyRequestOptions(baseRequestOptions);
+    if (state.reasoningSummarySkipped) {
+      baseOptions.skipReasoningSummary = true;
     }
-    includeReasoningSummary = shouldRequestReasoningSummary(attemptSettings, requestOptions);
-    var started = Date.now();
-    var payload = buildBody(attemptSettings, conversation, requestOptions);
-    var stream;
-    var receivedProgress = false;
-    if (settings.StreamResponses && options.allowStream && !settings.ShowThinking &&
-        !streamBuffered && !streamRetried && candidate.protocol === 'responses' &&
-        'onprogress' in request) {
+    baseOptions.requestAudio = !!(completionContext.audio && settings.SpokenReplies);
+    fitFunction = fitRequestContext;
+    if (typeof fitFunction === 'function') {
+      try {
+        fitted = fitFunction(attemptSettings, conversation, baseOptions, state.contextReduced);
+      } catch (e) {
+        finishOnce('Request context could not be prepared.');
+        return;
+      }
+      if (fitted && fitted.error) {
+        finishOnce(String(fitted.error));
+        return;
+      }
+      if (fitted && fitted.conversation) {
+        activeConversation = fitted.conversation;
+      }
+      if (fitted && fitted.options) {
+        attemptOptions = copyRequestOptions(fitted.options);
+      } else {
+        attemptOptions = baseOptions;
+      }
+    } else {
+      attemptOptions = baseOptions;
+    }
+    if (state.reasoningSummarySkipped) {
+      attemptOptions.skipReasoningSummary = true;
+    }
+    if (completionContext.audio && settings.SpokenReplies) {
+      attemptOptions.requestAudio = true;
+    }
+    includeReasoningSummary = shouldRequestReasoningSummary(attemptSettings, attemptOptions);
+    started = Date.now();
+    payload = buildBody(attemptSettings, activeConversation, attemptOptions);
+    if (payload && payload.max_completion_tokens !== undefined &&
+        (state.maxTokensFallback || transportRuntime.maxTokensFallback(attemptSettings))) {
+      payload.max_tokens = payload.max_completion_tokens;
+      delete payload.max_completion_tokens;
+    }
+    if (payload && payload.reasoning) {
+      if (state.reasoningSummarySkipped) {
+        delete payload.reasoning.summary;
+      }
+      if (state.reasoningEffortSkipped) {
+        delete payload.reasoning.effort;
+      }
+      if (payload.reasoning.summary === undefined && payload.reasoning.effort === undefined) {
+        delete payload.reasoning;
+      }
+    }
+    sentReasoningSummary = !!(payload && payload.reasoning && payload.reasoning.summary);
+    sentReasoningEffort = !!(payload && payload.reasoning && payload.reasoning.effort);
+    includeReasoningSummary = sentReasoningSummary;
+    sentNativeTools = !!(payload && payload.tools && payload.tools.length && attemptOptions.nativeTools);
+
+    streamEligible = candidate.protocol === 'responses' || candidate.protocol === 'chat';
+    if (settings.StreamResponses && attemptOptions.allowStream && !settings.ShowThinking &&
+        !transportRuntime.streamUnsupported(attemptSettings) && !state.streamRetried &&
+        streamEligible && 'onprogress' in request) {
       stream = responseStream.create(function(text) {
         watch.previewResponse(requestId, settings, stripThinking(text));
-      });
+      }, candidate.protocol);
       payload.stream = true;
       request.onprogress = function() {
         if (done || !isCurrentCompletion(completionContext) || request.status !== 200) { return; }
@@ -1262,23 +815,38 @@ function requestModel(settings, conversation, requestId, options, callback) {
             stream.read(request.responseText, false);
           }
         } catch (e) {
-          streamBuffered = true;
+          transportRuntime.markStreamUnsupported(attemptSettings);
         }
       };
     }
     body = JSON.stringify(payload);
+    requestBytes = modelTransport.utf8ByteLength(body);
 
-    common.logDebug('llm request mode=' + endpointProtocol(attemptSettings) + ' nativeTools=' + (requestOptions.nativeTools ? '1' : '0') + ' tools=' + ((requestOptions.toolDefinitions && requestOptions.toolDefinitions.length) || 0) + ' reasoningSummary=' + (includeReasoningSummary ? '1' : '0') + ' messages=' + conversation.length + ' bytes=' + body.length + ' timeoutMs=' + attemptSettings.RequestTimeoutMs);
+    common.logDebug('llm request mode=' + endpointProtocol(attemptSettings) + ' nativeTools=' + (attemptOptions.nativeTools ? '1' : '0') + ' tools=' + ((attemptOptions.toolDefinitions && attemptOptions.toolDefinitions.length) || 0) + ' reasoningSummary=' + (includeReasoningSummary ? '1' : '0') + ' messages=' + activeConversation.length + ' bytes=' + requestBytes + ' timeoutMs=' + attemptSettings.RequestTimeoutMs);
 
-    request.open('POST', attemptSettings.Endpoint, true);
-    request.setRequestHeader('Content-Type', 'application/json');
-    if (isMessagesEndpoint(attemptSettings)) {
-      request.setRequestHeader('x-api-key', attemptSettings.ApiKey);
-      request.setRequestHeader('anthropic-version', ANTHROPIC_API_VERSION);
-    } else {
-      request.setRequestHeader('Authorization', 'Bearer ' + attemptSettings.ApiKey);
+    headers = parseHeaders(attemptSettings.ProviderHeadersJson, attemptSettings.Endpoint);
+    if (headers.error) { finishOnce(headers.error); return; }
+    try {
+      request.open('POST', attemptSettings.Endpoint, true);
+      request.setRequestHeader('Content-Type', 'application/json');
+      if (isMessagesEndpoint(attemptSettings)) {
+        if (attemptSettings.ApiKey) {
+          if (headers.rows.some(function(row) { return row.name.toLowerCase() === 'x-api-key'; })) {
+            finishOnce('Use either API Key or an x-api-key header for Messages.');
+            return;
+          }
+          request.setRequestHeader('x-api-key', attemptSettings.ApiKey);
+        }
+        request.setRequestHeader('anthropic-version', ANTHROPIC_API_VERSION);
+      } else if (attemptSettings.ApiKey) {
+        request.setRequestHeader('Authorization', 'Bearer ' + attemptSettings.ApiKey);
+      }
+      opencodeSession.applySessionHeader(request, attemptSettings.Endpoint);
+      headers.rows.forEach(function(row) { request.setRequestHeader(row.name, row.value); });
+    } catch (e) {
+      finishOnce('Check the provider URL and request headers.');
+      return;
     }
-    opencodeSession.applySessionHeader(request, attemptSettings.Endpoint);
     request.timeout = attemptSettings.RequestTimeoutMs;
 
     if (!watch.trackXhr(requestId, request)) {
@@ -1287,6 +855,16 @@ function requestModel(settings, conversation, requestId, options, callback) {
 
     request.onload = function() {
       var json;
+      var rawText;
+      var responseBytes;
+      var status = request.status;
+      var detail;
+      var reasoningKind;
+      var reasoningRetry;
+      var validationError;
+      var recoverHandled;
+      var recoverySettings;
+      var message;
 
       watch.untrackXhr(requestId, request);
       if (!isCurrentCompletion(completionContext)) {
@@ -1294,104 +872,207 @@ function requestModel(settings, conversation, requestId, options, callback) {
       }
 
       if (stream) { request.onprogress = null; }
-      if (settings.PerformanceDiagnostics) { common.logDebug('performance modelMs=' + (Date.now() - started)); }
-      if (stream && (request.status === 400 || request.status === 422) &&
-          /stream/i.test(request.responseText || '')) {
-        streamRetried = true;
-        attempt(candidateIndex, skipReasoningSummary);
+      rawText = String(request.responseText || '');
+      responseBytes = modelTransport.utf8ByteLength(rawText);
+      if (stream && (status === 400 || status === 422) && /stream/i.test(rawText)) {
+        state.streamRetried = true;
+        retryCount += 1;
+        transportRuntime.markStreamUnsupported(attemptSettings);
+        common.logDebug('stream option rejected; retrying buffered');
+        attempt(candidateIndex);
         return;
       }
-      common.logDebug('llm response status=' + request.status + ' bytes=' + String(request.responseText || '').length);
+      common.logDebug('llm response status=' + status + ' bytes=' + responseBytes);
 
-      if (request.status < 200 || request.status >= 300) {
-        if (includeReasoningSummary && (request.status === 400 || request.status === 422) && !reasoningSummarySkipped) {
-          common.logDebug('reasoning summary rejected; retrying without summary');
-          reasoningSummarySkipped = true;
-          attempt(candidateIndex, true);
-          return;
-        }
-
-        if (plan.rotationActive && request.status === 500) {
-          common.logDebug('http 500 rotating protocol candidate=' + (candidateIndex + 1) + '/' + plan.candidates.length + ' failedProtocol=' + candidate.protocol);
-          if (candidateIndex + 1 < plan.candidates.length) {
-            attempt(candidateIndex + 1, false, false);
-          } else {
-            finishOnce('HTTP ' + request.status + ': ' + String(request.responseText || '').substring(0, 250), null, { status: request.status });
+      if (status < 200 || status >= 300) {
+        // Classify known gates without echoing error pages that may repeat credentials.
+        detail = describeProviderHttpError(status, rawText,
+          request.getResponseHeader('cf-access-domain'),
+          headers.rows.length);
+        reasoningKind = modelTransport.classifyReasoningError(status, rawText);
+        if (reasoningKind) {
+          reasoningRetry = false;
+          if ((reasoningKind === 'summary' || reasoningKind === 'all') &&
+              sentReasoningSummary && !state.reasoningSummarySkipped) {
+            state.reasoningSummarySkipped = true;
+            reasoningRetry = true;
           }
+          if ((reasoningKind === 'effort' || reasoningKind === 'all') &&
+              sentReasoningEffort && !state.reasoningEffortSkipped) {
+            state.reasoningEffortSkipped = true;
+            reasoningRetry = true;
+          }
+          if (reasoningRetry) {
+            retryCount += 1;
+            common.logDebug('reasoning option rejected; retrying without rejected reasoning');
+            attempt(candidateIndex);
+            return;
+          }
+        }
+        if (modelTransport.isUnsupportedMaxCompletionTokensError(status, rawText) &&
+            payload && payload.max_completion_tokens !== undefined && !state.maxTokensFallback) {
+          state.maxTokensFallback = true;
+          transportRuntime.markMaxTokensFallback(attemptSettings);
+          retryCount += 1;
+          common.logDebug('max_completion_tokens rejected; retrying with max_tokens');
+          attempt(candidateIndex);
           return;
         }
-
-        if (isTransientHttpStatus(request.status) && !transientRetried) {
-          common.logDebug('transient http status=' + request.status + '; retrying once');
-          scheduleTransientRetry(function() {
-            attempt(candidateIndex, skipReasoningSummary);
+        if (modelTransport.isContextOverflowError(status, rawText) && !state.contextReduced) {
+          if (typeof fitRequestContext === 'function') {
+            state.contextReduced = true;
+            retryCount += 1;
+            common.logDebug('context overflow; retrying with reduced context');
+            attempt(candidateIndex);
+            return;
+          }
+        }
+        if (modelTransport.isTransientStatus(status) && !state.transientRetried) {
+          state.transientRetried = true;
+          retryCount += 1;
+          common.logDebug('transient http status=' + status + '; retrying once');
+          scheduleCompletionTimer(completionContext, function() {
+            if (done) {
+              return;
+            }
+            attempt(candidateIndex);
           }, parseRetryAfterMs(request));
           return;
         }
-
-        finishOnce('HTTP ' + request.status + ': ' + String(request.responseText || '').substring(0, 250), null, { status: request.status });
+        if (plan.rotationActive &&
+            !(completionContext && completionContext.toolsStarted) &&
+            !(options && (options.disableProtocolRotation || options.noRotation)) &&
+            !(attemptOptions && (attemptOptions.disableProtocolRotation || attemptOptions.noRotation)) &&
+            candidateIndex + 1 < plan.candidates.length &&
+            modelTransport.isProtocolEndpointUnsupported(status, rawText)) {
+          retryCount += 1;
+          common.logDebug('protocol endpoint unsupported; rotating protocol candidate=' + (candidateIndex + 2) + '/' + plan.candidates.length + ' failedProtocol=' + candidate.protocol);
+          attempt(candidateIndex + 1);
+          return;
+        }
+        logPerformance(status, null, requestBytes, responseBytes, started);
+        finishOnce('HTTP ' + status + ': ' + detail, null,
+          makeErrorMeta(status, rawText, sentNativeTools, candidate.protocol));
         return;
       }
 
       try {
-        if (stream && !receivedProgress) { streamBuffered = true; }
-        if (stream && !/^\s*\{/.test(request.responseText)) {
-          json = stream.read(request.responseText + '\n\n', true);
+        if (stream && !receivedProgress) {
+          transportRuntime.markStreamUnsupported(attemptSettings);
+        }
+        if (stream && !/^\s*\{/.test(rawText)) {
+          json = stream.read(rawText + '\n\n', true);
           if (!json) { throw new Error('Incomplete response stream'); }
         } else {
-          json = JSON.parse(request.responseText);
+          json = JSON.parse(rawText);
         }
       } catch (e) {
         if (stream) {
-          streamRetried = true;
-          attempt(candidateIndex, skipReasoningSummary);
+          state.streamRetried = true;
+          retryCount += 1;
+          transportRuntime.markStreamUnsupported(attemptSettings);
+          common.logDebug('stream response failed; retrying buffered');
+          attempt(candidateIndex);
           return;
         }
-        finishOnce('Bad JSON response');
+        logPerformance(status, null, requestBytes, responseBytes, started);
+        finishOnce('Bad JSON response', null, { status: status, protocol: candidate.protocol, nativeUnsupported: false });
         return;
       }
 
-      if (settings.PerformanceDiagnostics && json && json.usage) {
-        var details = json.usage.input_tokens_details || json.usage.prompt_tokens_details || {};
-        common.logDebug('performance cachedTokens=' + (Number(details.cached_tokens) || 0));
+      logPerformance(status, json, requestBytes, responseBytes, started);
+      if (typeof validateModelResponse === 'function') {
+        try {
+          validationError = validateModelResponse(json, candidate.protocol);
+        } catch (e2) {
+          finishOnce('Invalid model response');
+          return;
+        }
+        if (validationError) {
+          finishOnce(String(validationError), null, { status: status, protocol: candidate.protocol, nativeUnsupported: false });
+          return;
+        }
+      }
+      if (settings) {
+        settings.Endpoint = attemptSettings.Endpoint;
+        settings._pinnedProtocol = candidate.protocol;
       }
       if (plan.rotationActive) {
         endpointCache.remember(plan.originalEndpoint, attemptSettings.Model, cacheProtocolNameFromInternal(candidate.protocol));
       }
 
-      finishOnce(null, json, { status: request.status });
+      message = json && getChoiceMessage(json);
+      if (completionContext) { completionContext.replyAudio = null; }
+      if (completionContext && settings.SpokenReplies && message && message.audio &&
+          !(message.tool_calls && message.tool_calls.length)) {
+        completionContext.replyAudio = audioCodec.speech(message.audio);
+        if (!message.content) {
+          message.content = message.audio.transcript ||
+            (completionContext.replyAudio ? 'Voice reply' : 'Voice reply unavailable. Check audio settings and format.');
+        }
+      }
+      if (typeof recoverModelResponse === 'function') {
+        try {
+          recoverySettings = shallowCopySettings(settings);
+          if (typeof recoverySettings._turnStart === 'number' &&
+              isFinite(recoverySettings._turnStart)) {
+            recoverySettings._turnStart -= conversation.length - activeConversation.length;
+          }
+          recoverHandled = recoverModelResponse(completionContext, recoverySettings,
+            activeConversation, attemptOptions, json, finishOnce);
+        } catch (e3) {
+          finishOnce('Response recovery failed.');
+          return;
+        }
+        if (recoverHandled === true) {
+          return;
+        }
+      }
+      finishOnce(null, json, { status: status, protocol: candidate.protocol });
     };
 
     request.onerror = function() {
-      if (stream) { streamRetried = true; request.onprogress = null; }
+      if (stream) { state.streamRetried = true; request.onprogress = null; }
       watch.untrackXhr(requestId, request);
       if (!isCurrentCompletion(completionContext)) {
         return;
       }
       common.logDebug('llm network error');
-      if (!transientRetried) {
-        scheduleTransientRetry(function() {
-          attempt(candidateIndex, skipReasoningSummary);
+      if (!state.transientRetried) {
+        state.transientRetried = true;
+        retryCount += 1;
+        scheduleCompletionTimer(completionContext, function() {
+          if (done) {
+            return;
+          }
+          attempt(candidateIndex);
         }, 0);
         return;
       }
-      finishOnce('Network error');
+      logPerformance(0, null, requestBytes, 0, started);
+      finishOnce('Network error', null, { protocol: candidate.protocol, nativeUnsupported: false });
     };
 
     request.ontimeout = function() {
-      if (stream) { streamRetried = true; request.onprogress = null; }
+      if (stream) { state.streamRetried = true; request.onprogress = null; }
       watch.untrackXhr(requestId, request);
       if (!isCurrentCompletion(completionContext)) {
         return;
       }
       common.logDebug('llm timeout');
-      if (!transientRetried) {
-        scheduleTransientRetry(function() {
-          attempt(candidateIndex, skipReasoningSummary);
+      if (!state.transientRetried) {
+        state.transientRetried = true;
+        retryCount += 1;
+        scheduleCompletionTimer(completionContext, function() {
+          if (done) {
+            return;
+          }
+          attempt(candidateIndex);
         }, 0);
         return;
       }
-      finishOnce('Request timed out');
+      logPerformance(0, null, requestBytes, 0, started);
+      finishOnce('Request timed out', null, { protocol: candidate.protocol, nativeUnsupported: false });
     };
 
     request.onabort = function() {
@@ -1401,7 +1082,7 @@ function requestModel(settings, conversation, requestId, options, callback) {
     request.send(body);
   }
 
-  attempt(0, false, false);
+  attempt(0);
 }
 
 function getUsageToken(usage, primaryName, fallbackName) {
@@ -1432,12 +1113,20 @@ function updateProgressContextSizes(requestId, settings, json) {
   var inputText = '';
   var outputText = '';
 
-  if (!settings.ShowInputContextSize && !settings.ShowOutputContextSize) {
+  var metrics = s_active_completion && s_active_completion.metrics;
+  if (!metrics && !settings.ShowInputContextSize && !settings.ShowOutputContextSize) {
     return;
   }
 
   inputTokens = getUsageToken(usage, 'input_tokens', 'prompt_tokens');
   outputTokens = getUsageToken(usage, 'output_tokens', 'completion_tokens');
+  if (metrics) {
+    metrics.protocol = endpointProtocol(settings);
+    metrics.rounds += 1;
+    if (inputTokens !== null) { metrics.input = (metrics.input || 0) + inputTokens; }
+    if (outputTokens !== null) { metrics.output = (metrics.output || 0) + outputTokens; }
+    if (!settings.ShowInputContextSize && !settings.ShowOutputContextSize) { return; }
+  }
 
   if (settings.ShowInputContextSize && inputTokens !== null) {
     inputText = String(inputTokens);
@@ -1449,20 +1138,210 @@ function updateProgressContextSizes(requestId, settings, json) {
   watch.progressSetContextSizes(requestId, inputText, outputText);
 }
 
-function getChoiceMessage(json) {
-  if (json.choices && json.choices.length && json.choices[0].message) {
-    return json.choices[0].message;
+function validateModelResponse(json, protocol) {
+  return require('./model_response').validateModelResponse(json, protocol);
+}
+
+function recoverModelResponse(context, settings, conversation, options, json, callback) {
+  var modelResponse = require('./model_response');
+  var protocol;
+  var validationError;
+  var visible;
+  var partial;
+  var exhausted;
+  var emptyAnswer;
+  var recoveryConversation;
+  var fittedRecovery;
+  var requestId;
+  var partialNotice = '\n\nResponse incomplete: continuation failed.';
+  var toolNotice = 'Recovery requested another tool. No additional actions were run. I can only provide a text answer.';
+
+  if (typeof callback !== 'function') {
+    return false;
+  }
+  if (!context || context.responseRecoveryAttempted === true ||
+      context.audio || context.replyAudio) {
+    return false;
+  }
+  if (!settings || !conversation ||
+      Object.prototype.toString.call(conversation) !== '[object Array]') {
+    return false;
+  }
+  if (options && (options.responseRecoveryAttempted === true ||
+      options.recoveryAttempted === true || options.disableResponseRecovery === true ||
+      options.requestAudio === true)) {
+    return false;
+  }
+  protocol = (options && options.protocol) || endpointProtocol(settings);
+  validationError = modelResponse.validateModelResponse(json, protocol);
+  if (validationError) {
+    return false;
+  }
+  if (modelResponse.findToolCalls(json) || modelResponse.extractRefusal(json) ||
+      modelResponse.hasContentFilter(json) || modelResponse.hasAudioResponse(json)) {
+    return false;
+  }
+  visible = modelResponse.stripThinking(modelResponse.extractResponseText(json));
+  exhausted = modelResponse.isTokenExhausted(json);
+  emptyAnswer = !common.trim(visible);
+  if (!exhausted && !emptyAnswer) {
+    return false;
+  }
+  partial = exhausted && !emptyAnswer ? String(visible) : '';
+  if (partial.length > 12000) {
+    partial = partial.substring(0, 12000);
   }
 
-  return null;
+  context.responseRecoveryAttempted = true;
+  if (options) {
+    options.responseRecoveryAttempted = true;
+  }
+  recoveryConversation = modelResponse.buildRecoveryConversation(conversation, protocol, partial);
+  requestId = context.requestId;
+  var requestModelOptions = { allowStream: false };
+
+  function finishPartial(reason) {
+    var marked = partial + partialNotice;
+    var result = modelResponse.sanitizeRecoveredResponse({}, marked, {
+      status: 'incomplete',
+      incomplete_details: { reason: 'continuation_failed' }
+    });
+    context.partialResponse = true;
+    context.responseRecoveryFailed = true;
+    if (reason) {
+      context.responseRecoveryError = reason;
+    }
+    callback(null, result, {
+      recovered: true,
+      recoveryFailed: true,
+      partial: true,
+      error: reason || 'Continuation failed'
+    });
+  }
+
+  function finishFallback(error) {
+    context.responseRecoveryFailed = true;
+    if (error) {
+      context.responseRecoveryError = error;
+      callback(error, json, {
+        recovered: true,
+        recoveryFailed: true,
+        partial: false
+      });
+      return;
+    }
+    callback(null, json, {
+      recovered: true,
+      recoveryFailed: true,
+      partial: false
+    });
+  }
+
+  function onRecovered(error, recoveredJson) {
+    var recoveredText;
+    var recoveredRefusal;
+    var finalText;
+    var result;
+
+    if (error) {
+      if (partial) {
+        finishPartial(error);
+      } else {
+        finishFallback(error);
+      }
+      return;
+    }
+    validationError = modelResponse.validateModelResponse(recoveredJson, protocol);
+    if (validationError) {
+      if (partial) {
+        finishPartial(validationError);
+      } else {
+        finishFallback(validationError);
+      }
+      return;
+    }
+    if (modelResponse.findToolCalls(recoveredJson)) {
+      finalText = partial ? modelResponse.joinContinuation(partial, '\n\n' + toolNotice) : toolNotice;
+      if (partial) {
+        context.partialResponse = true;
+      }
+      context.responseRecoveryToolBlocked = true;
+      callback(null, modelResponse.sanitizeRecoveredResponse(recoveredJson, finalText), {
+        recovered: true,
+        recoveryFailed: false,
+        partial: !!partial,
+        toolCallBlocked: true
+      });
+      return;
+    }
+    recoveredRefusal = modelResponse.extractRefusal(recoveredJson);
+    if (recoveredRefusal) {
+      finalText = partial ? modelResponse.joinContinuation(partial, '\n\n' + recoveredRefusal) : recoveredRefusal;
+      if (partial) {
+        context.partialResponse = true;
+      }
+      callback(null, modelResponse.sanitizeRecoveredResponse(recoveredJson, finalText), {
+        recovered: true,
+        recoveryFailed: false,
+        partial: !!partial,
+        refusal: true
+      });
+      return;
+    }
+    if (modelResponse.hasContentFilter(recoveredJson) || modelResponse.hasAudioResponse(recoveredJson)) {
+      if (partial) {
+        finishPartial('Continuation blocked');
+      } else {
+        finishFallback('Response continuation was blocked.');
+      }
+      return;
+    }
+    recoveredText = modelResponse.stripThinking(modelResponse.extractResponseText(recoveredJson));
+    if (!common.trim(recoveredText)) {
+      if (partial) {
+        finishPartial('Continuation produced no text');
+      } else {
+        finishFallback('');
+      }
+      return;
+    }
+    finalText = partial ? modelResponse.joinContinuation(partial, recoveredText) : recoveredText;
+    result = modelResponse.sanitizeRecoveredResponse(recoveredJson, finalText);
+    if (partial) {
+      context.partialResponse = true;
+    }
+    callback(null, result, {
+      recovered: true,
+      recoveryFailed: false,
+      partial: !!partial
+    });
+  }
+
+  if (typeof fitRequestContext === 'function') {
+    try {
+      fittedRecovery = fitRequestContext(settings, recoveryConversation, requestModelOptions, false);
+    } catch (e) {
+      fittedRecovery = { error: 'Request context could not be prepared.' };
+    }
+    if (fittedRecovery && fittedRecovery.error) {
+      if (partial) {
+        finishPartial(String(fittedRecovery.error));
+      } else {
+        finishFallback(String(fittedRecovery.error));
+      }
+      return true;
+    }
+  }
+  requestModel(settings, recoveryConversation, requestId, requestModelOptions, onRecovered);
+  return true;
+}
+
+function getChoiceMessage(json) {
+  return require('./model_response').getChoiceMessage(json);
 }
 
 function getFinishReason(json) {
-  if (json.choices && json.choices.length) {
-    return json.choices[0].finish_reason || '';
-  }
-
-  return '';
+  return require('./model_response').getFinishReason(json);
 }
 
 function appendThinkingText(base, value) {
@@ -1474,86 +1353,12 @@ function appendThinkingText(base, value) {
   return base + (base ? '\n\n' : '') + value;
 }
 
-function collectThinkingText(content) {
-  var text = common.collectTextFromContent(content);
-  var i;
-
-  if (text || !content) {
-    return text;
-  }
-
-  if (content.summary) {
-    return collectThinkingText(content.summary);
-  }
-  if (content.reasoning) {
-    return collectThinkingText(content.reasoning);
-  }
-  if (content.reasoning_content) {
-    return collectThinkingText(content.reasoning_content);
-  }
-  if (content.reasoning_details) {
-    return collectThinkingText(content.reasoning_details);
-  }
-  if (content.thinking) {
-    return collectThinkingText(content.thinking);
-  }
-  if (content.thinking_content) {
-    return collectThinkingText(content.thinking_content);
-  }
-
-  if (content.length) {
-    for (i = 0; i < content.length; i += 1) {
-      text += collectThinkingText(content[i]);
-    }
-  }
-
-  return text;
-}
-
-function appendThinkingContent(base, content) {
-  return appendThinkingText(base, collectThinkingText(content));
-}
-
 function extractMessageThinking(message) {
-  var thinking = '';
-
-  if (!message) {
-    return '';
-  }
-
-  thinking = appendThinkingContent(thinking, message.reasoning_content);
-  thinking = appendThinkingContent(thinking, message.reasoning);
-  thinking = appendThinkingContent(thinking, message.reasoning_details);
-  thinking = appendThinkingContent(thinking, message.thinking);
-  thinking = appendThinkingContent(thinking, message.thinking_content);
-
-  return thinking;
+  return require('./model_response').extractMessageThinking(message);
 }
 
 function extractResponseThinking(json) {
-  var thinking = extractMessageThinking(getChoiceMessage(json));
-  var i;
-  var item;
-
-  if (json.output && json.output.length) {
-    for (i = 0; i < json.output.length; i += 1) {
-      item = json.output[i];
-      if (item.type === 'reasoning' || item.reasoning) {
-        thinking = appendThinkingContent(thinking, item.summary || item.content || item.reasoning || item);
-      }
-    }
-  }
-
-  if (json.content && json.content.length) {
-    for (i = 0; i < json.content.length; i += 1) {
-      item = json.content[i] || {};
-      if (item.type === 'thinking' && typeof item.thinking === 'string') {
-        thinking = appendThinkingText(thinking, item.thinking);
-      }
-    }
-  }
-
-  return thinking;
+  return require('./model_response').extractResponseThinking(json);
 }
 
 function extractThinkingBlocks(text) {
@@ -1583,49 +1388,7 @@ function summarizeResponseShape(json) {
 }
 
 function extractResponseText(json) {
-  var answer = '';
-  var i;
-  var j;
-  var item;
-  var content;
-  var hasOutputText = !!json.output_text;
-  var message;
-
-  if (hasOutputText) {
-    answer = json.output_text;
-  }
-
-  message = getChoiceMessage(json);
-  if (message) {
-    answer = answer || common.collectTextFromContent(message.content);
-    answer = answer || common.collectTextFromContent(message.output_text);
-    answer = answer || common.collectTextFromContent(message.text);
-  }
-
-  if (json.output && json.output.length) {
-    for (i = 0; i < json.output.length; i += 1) {
-      item = json.output[i];
-      if (item.content && item.content.length) {
-        for (j = 0; j < item.content.length; j += 1) {
-          content = item.content[j];
-          if (!hasOutputText && (content.type === 'output_text' || content.type === 'text')) {
-            answer += content.text || '';
-          }
-        }
-      }
-    }
-  }
-
-  if (json.content && json.content.length) {
-    for (i = 0; i < json.content.length; i += 1) {
-      item = json.content[i] || {};
-      if (!hasOutputText && item.type === 'text' && typeof item.text === 'string') {
-        answer += item.text;
-      }
-    }
-  }
-
-  return answer;
+  return require('./model_response').extractResponseText(json);
 }
 
 function stripThinking(text) {
@@ -1674,58 +1437,11 @@ function appendToolRoundTrace(base, json, toolCalls, toolMap) {
 }
 
 function extractRefusal(json) {
-  var message = getChoiceMessage(json);
-  var i;
-  var j;
-  var item;
-  var content;
-
-  if (message && message.refusal) {
-    return common.trim(String(message.refusal));
-  }
-
-  if (message && message.content && message.content.length) {
-    for (i = 0; i < message.content.length; i += 1) {
-      content = message.content[i] || {};
-      if (content.type === 'refusal' && content.text) {
-        return common.trim(String(content.text));
-      }
-    }
-  }
-
-  if (json.output && json.output.length) {
-    for (i = 0; i < json.output.length; i += 1) {
-      item = json.output[i] || {};
-      if (item.content && item.content.length) {
-        for (j = 0; j < item.content.length; j += 1) {
-          content = item.content[j] || {};
-          if (content.type === 'refusal' && content.text) {
-            return common.trim(String(content.text));
-          }
-        }
-      }
-    }
-  }
-
-  return '';
+  return require('./model_response').extractRefusal(json);
 }
 
 function extractIncompleteReason(json) {
-  var status = String(json && json.status || '');
-  var details = json && json.incomplete_details;
-
-  if (status !== 'incomplete') {
-    if (json && json.stop_reason === 'max_tokens') {
-      return 'max_tokens';
-    }
-    return '';
-  }
-
-  if (details && details.reason) {
-    return common.trim(String(details.reason));
-  }
-
-  return '';
+  return require('./model_response').extractIncompleteReason(json);
 }
 
 function parseResponse(json, showThinking, extraThinking) {
@@ -1772,511 +1488,32 @@ function parseResponse(json, showThinking, extraThinking) {
   return 'Thinking:\n' + thinking + '\n\nAnswer:\n' + stripThinking(result);
 }
 
-function stripCodeFence(text) {
-  var value = common.trim(text);
-  var match = value.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-
-  if (match) {
-    return common.trim(match[1]);
-  }
-
-  return value;
-}
-
-function parseJsonFromText(text) {
-  var value = stripCodeFence(stripThinking(text));
-  var parsed;
-  var start;
-  var end;
-
-  try {
-    return JSON.parse(value);
-  } catch (e) {
-    start = value.indexOf('{');
-    end = value.lastIndexOf('}');
-    if (start !== -1 && end !== -1 && end > start) {
-      try {
-        return JSON.parse(value.substring(start, end + 1));
-      } catch (e2) {}
-    }
-
-    start = value.indexOf('[');
-    end = value.lastIndexOf(']');
-    if (start === -1 || end === -1 || end <= start) {
-      return null;
-    }
-
-    try {
-      parsed = JSON.parse(value.substring(start, end + 1));
-    } catch (e3) {
-      return null;
-    }
-  }
-
-  return parsed;
-}
-
-function normalizeToolCall(call, index) {
-  var fn;
-  var name;
-  var args;
-  var id;
-
-  call = call || {};
-  fn = call.function && typeof call.function === 'object' ? call.function : null;
-  if (fn) {
-    name = fn.name || call.name || call.tool;
-    args = fn.arguments;
-  } else {
-    name = call.name || call.tool || (typeof call.function === 'string' ? call.function : '');
-    args = call.arguments;
-  }
-
-  if (args === undefined) {
-    args = call.args;
-  }
-  if (args === undefined) {
-    args = call.parameters;
-  }
-  if (args === undefined) {
-    args = call.params;
-  }
-  if (args === undefined) {
-    args = call.input;
-  }
-  if (args === undefined) {
-    args = {};
-  }
-
-  id = call.id || call.call_id || call.tool_call_id || name || ('call_' + index);
-
-  return {
-    id: id,
-    call_id: call.call_id || id,
-    name: name,
-    arguments: args
-  };
-}
-
-function addToolCall(result, call, toolMap, allowUnknown) {
-  var normalized = normalizeToolCall(call, result.length + 1);
-
-  if (!normalized.name) {
-    return;
-  }
-
-  if (!allowUnknown && toolMap && !toolMap[normalized.name]) {
-    return;
-  }
-
-  result.push(normalized);
-}
-
-function parsedToolCalls(parsed, toolMap) {
-  var result = [];
-  var i;
-
-  if (!parsed) {
-    return result;
-  }
-
-  if (Object.prototype.toString.call(parsed) === '[object Array]') {
-    for (i = 0; i < parsed.length; i += 1) {
-      addToolCall(result, parsed[i], toolMap, false);
-    }
-    return result;
-  }
-
-  if (parsed && parsed.tool_calls && parsed.tool_calls.length) {
-    for (i = 0; i < parsed.tool_calls.length; i += 1) {
-      addToolCall(result, parsed.tool_calls[i], toolMap, true);
-    }
-    return result;
-  }
-
-  if (parsed && parsed.tool_calls && typeof parsed.tool_calls === 'object') {
-    addToolCall(result, parsed.tool_calls, toolMap, true);
-    return result;
-  }
-
-  if (parsed && parsed.tool_call && typeof parsed.tool_call === 'object') {
-    addToolCall(result, parsed.tool_call, toolMap, true);
-    return result;
-  }
-
-  if (parsed && parsed.function_call && typeof parsed.function_call === 'object') {
-    addToolCall(result, parsed.function_call, toolMap, true);
-    return result;
-  }
-
-  if (parsed && parsed.name && toolMap && toolMap[parsed.name]) {
-    addToolCall(result, parsed, toolMap, false);
-    return result;
-  }
-
-  if (parsed && parsed.function && parsed.function.name && toolMap && toolMap[parsed.function.name]) {
-    addToolCall(result, parsed, toolMap, false);
-    return result;
-  }
-
-  return result;
-}
-
-function parseToolCalls(text, toolMap) {
-  return parsedToolCalls(parseJsonFromText(text), toolMap);
-}
+var toolLoop = require('./tool_loop');
 
 function extractNativeToolCalls(json) {
-  var result = [];
-  var message = getChoiceMessage(json);
-  var i;
-  var item;
-
-  if (message && message.tool_calls && message.tool_calls.length) {
-    for (i = 0; i < message.tool_calls.length; i += 1) {
-      addToolCall(result, message.tool_calls[i], null, true);
-    }
-  }
-
-  if (message && message.function_call) {
-    addToolCall(result, {
-      id: message.function_call.id || message.function_call.name,
-      function: message.function_call
-    }, null, true);
-  }
-
-  if (json.output && json.output.length) {
-    for (i = 0; i < json.output.length; i += 1) {
-      item = json.output[i] || {};
-      if (item.type === 'function_call' || (item.name && item.arguments !== undefined && item.call_id)) {
-        addToolCall(result, item, null, true);
-      }
-    }
-  }
-
-  if (json.content && json.content.length) {
-    for (i = 0; i < json.content.length; i += 1) {
-      item = json.content[i] || {};
-      if (item.type === 'tool_use') {
-        addToolCall(result, item, null, true);
-      }
-    }
-  }
-
-  return result;
+  return toolLoop.extractNativeToolCalls(json);
 }
 
 function extractToolCallBatch(json, mode, toolMap) {
-  var nativeCalls;
-  var textCalls;
-
-  if (mode === 'native') {
-    nativeCalls = extractNativeToolCalls(json);
-    if (nativeCalls.length) {
-      return { source: 'native', calls: nativeCalls };
-    }
-  }
-
-  textCalls = parseToolCalls(extractResponseText(json), toolMap);
-  if (textCalls.length) {
-    return { source: 'text', calls: textCalls };
-  }
-
-  return { source: '', calls: [] };
+  return toolLoop.extractToolCallBatch(json, mode, toolMap, {
+    extractResponseText: extractResponseText
+  });
 }
 
 function buildToolCapNotice() {
-  return TOOL_CAP_NOTICE;
+  return toolResults.buildToolCapNotice();
 }
 
 function formatToolResultOutput(result) {
-  var sanitized = sanitizeToolResult(result);
-  if (sanitized.error) { return common.safeJson({ error: sanitized.error }); }
-  return common.safeJson({ result: sanitized.result });
-}
-
-function capErrorText(value) {
-  var text = String(value || '');
-  var suffix = '... [truncated]';
-  var maximum = 900;
-  if (text.length <= maximum) { return text; }
-  return text.substring(0, maximum - suffix.length) + suffix;
-}
-
-function boundedToolError(value) {
-  var text = String(value || '');
-  if (text.length <= MAX_TOOL_RESULT_CHARS) { return text; }
-  return TOOL_ERROR_OMISSION;
-}
-
-function capPlainToolValue(value, limit) {
-  var text = String(value || '');
-  if (text.length <= limit) { return text; }
-  if (limit > TOOL_RESULT_TRUNCATION_SUFFIX.length) {
-    return text.substring(0, limit - TOOL_RESULT_TRUNCATION_SUFFIX.length) + TOOL_RESULT_TRUNCATION_SUFFIX;
-  }
-  return null;
-}
-
-function structuredOmission(reason, limit) {
-  var text = common.safeJson({ error: reason });
-  if (text.length <= limit) { return text; }
-  text = common.safeJson({ error: 'Omitted' });
-  if (text.length <= limit) { return text; }
-  return limit >= 4 ? 'null' : null;
-}
-
-function isTrustedMcpResultEnvelope(result, value) {
-  return result && result._mcpResultEnvelope === true && value && typeof value === 'object' && value.mcpResult === true &&
-    typeof value.text === 'string' && Object.prototype.hasOwnProperty.call(value, 'structuredContent');
-}
-
-function capMcpResultEnvelope(value, limit) {
-  var text = value.text;
-  var structuredContent = value.structuredContent;
-  var textTruncated = value.textTruncated === true;
-  var structuredContentOmitted = value.structuredContentOmitted === true;
-  var omittedBlocks = typeof value.omittedBlocks === 'number' && isFinite(value.omittedBlocks) && value.omittedBlocks > 0 ? Math.floor(value.omittedBlocks) : 0;
-  var low;
-  var high;
-  var middle;
-  var candidate;
-  var best = null;
-
-  function serialize(candidateText) {
-    var output = {
-      mcpResult: true,
-      text: candidateText,
-      structuredContent: structuredContent
-    };
-    if (textTruncated) { output.textTruncated = true; }
-    if (structuredContentOmitted) { output.structuredContentOmitted = true; }
-    if (omittedBlocks) { output.omittedBlocks = omittedBlocks; }
-    return JSON.stringify(output);
-  }
-
-  try {
-    candidate = serialize(text);
-    if (candidate.length <= limit) { return candidate; }
-
-    textTruncated = true;
-    candidate = serialize('');
-    if (candidate.length > limit) {
-      structuredContent = { error: 'Structured MCP content omitted: remaining tool-result budget is too small' };
-      structuredContentOmitted = true;
-      candidate = serialize('');
-      if (candidate.length > limit) { return null; }
-    }
-
-    low = 0;
-    high = text.length;
-    while (low <= high) {
-      middle = Math.floor((low + high) / 2);
-      if (middle > 0 && middle < text.length && text.charCodeAt(middle - 1) >= 0xD800 && text.charCodeAt(middle - 1) <= 0xDBFF &&
-          text.charCodeAt(middle) >= 0xDC00 && text.charCodeAt(middle) <= 0xDFFF) {
-        middle -= 1;
-      }
-      candidate = serialize(text.substring(0, middle));
-      if (candidate.length <= limit) {
-        best = candidate;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
-    }
-    return best;
-  } catch (e) {
-    return null;
-  }
-}
-
-function sanitizeToolResult(result) {
-  var output = {};
-  var value;
-  var parsed;
-  var structured;
-  if (!result || typeof result !== 'object') { result = {}; }
-  if (result.id !== undefined) { output.id = capErrorText(result.id).substring(0, 128); }
-  if (result.call_id !== undefined) { output.call_id = capErrorText(result.call_id).substring(0, 128); }
-  if (result.name !== undefined) { output.name = capErrorText(result.name).substring(0, 128); }
-  if (result.error) {
-    output.error = boundedToolError(result.error);
-    return output;
-  }
-  if (result.result === undefined) { return output; }
-
-  structured = result._structuredResult === true ||
-    (result.result !== null && typeof result.result === 'object');
-  if (structured) {
-    value = typeof result.result === 'string' ? result.result : common.safeJson(result.result);
-    try {
-      parsed = JSON.parse(value);
-      output.result = parsed;
-    } catch (e) {
-      output.result = { error: 'Structured tool result omitted: invalid JSON' };
-    }
-    return output;
-  }
-
-  output.result = String(result.result);
-  return output;
+  return toolResults.formatToolResultOutput(result);
 }
 
 function sanitizeToolResults(results) {
-  var sanitized = [];
-  var i;
-  for (i = 0; i < results.length; i += 1) {
-    sanitized.push(sanitizeToolResult(results[i]));
-  }
-  return sanitized;
-}
-
-function errorForReservedAllowance(error, allowance) {
-  var text = String(error || '');
-  if (text.length <= allowance && text.length <= MAX_TOOL_RESULT_CHARS) { return text; }
-  if (TOOL_ERROR_OMISSION.length <= allowance) { return TOOL_ERROR_OMISSION; }
-  if ('Omitted'.length <= allowance) { return 'Omitted'; }
-  return '';
+  return toolResults.sanitizeToolResults(results);
 }
 
 function capToolResults(results, remainingChars, options) {
-  var i;
-  var result;
-  var value;
-  var limit;
-  var structured;
-  var parsed;
-  var futureSlots;
-  var slotCount;
-  var noticeLength;
-  var slotAllowance;
-  var remainingData;
-  var omissionReason;
-  var omission;
-
-  options = options || {};
-  remainingChars = typeof remainingChars === 'number' && isFinite(remainingChars) ? Math.max(0, remainingChars) : MAX_TOOL_RESULTS_TOTAL_CHARS;
-  futureSlots = typeof options.futureSlots === 'number' && isFinite(options.futureSlots) ? Math.max(0, Math.floor(options.futureSlots)) : 0;
-  slotCount = results.length + futureSlots;
-  noticeLength = options.includeCapNotice || futureSlots > 0 ? TOOL_CAP_NOTICE.length : 0;
-  slotAllowance = slotCount > 0 ? Math.min(
-    TOOL_RESULT_ERROR_RESERVE_CHARS,
-    Math.floor(Math.max(0, remainingChars - noticeLength) / slotCount)
-  ) : 0;
-  remainingData = Math.max(0, remainingChars - noticeLength - slotAllowance * slotCount);
-
-  for (i = 0; i < results.length; i += 1) {
-    result = results[i] || {};
-    if (result.error) {
-      value = String(result.error);
-      limit = Math.min(MAX_TOOL_RESULT_CHARS, remainingData + slotAllowance);
-      if (value.length > limit) {
-        value = errorForReservedAllowance(value, slotAllowance);
-      }
-      result.error = value;
-      remainingChars -= result.error.length;
-      remainingData += slotAllowance - result.error.length;
-      continue;
-    }
-    if (result.result === undefined || (result.result === null && result._structuredResult !== true)) {
-      remainingData += slotAllowance;
-      continue;
-    }
-
-    value = typeof result.result === 'string' ? result.result : common.safeJson(result.result);
-    structured = result._structuredResult === true ||
-      (result.result !== null && typeof result.result === 'object');
-    if (structured) {
-      parsed = null;
-      try {
-        parsed = JSON.parse(value);
-        value = common.safeJson(parsed);
-      } catch (e) {
-        value = common.safeJson({ error: 'Structured tool result omitted: invalid JSON' });
-      }
-      if (isTrustedMcpResultEnvelope(result, parsed)) {
-        omissionReason = value.length > MAX_TOOL_RESULT_CHARS ?
-          'Structured MCP result omitted: per-result limit exceeded' :
-          'Structured MCP result omitted: budget reserved for other results';
-        limit = Math.min(MAX_TOOL_RESULT_CHARS, remainingData + slotAllowance);
-        value = capMcpResultEnvelope(parsed, limit);
-        if (value !== null) {
-          remainingChars -= value.length;
-          remainingData += slotAllowance - value.length;
-          result.result = value;
-          result._structuredResult = true;
-          continue;
-        }
-        value = structuredOmission(omissionReason, slotAllowance);
-        if (value === null) {
-          delete result.result;
-          delete result._structuredResult;
-          result.error = errorForReservedAllowance(TOOL_RESULT_ERROR_OMISSION, slotAllowance);
-          remainingChars -= result.error.length;
-          remainingData += slotAllowance - result.error.length;
-          continue;
-        }
-        remainingChars -= value.length;
-        remainingData += slotAllowance - value.length;
-        result.result = value;
-        result._structuredResult = true;
-        continue;
-      }
-      limit = Math.min(MAX_TOOL_RESULT_CHARS, remainingData + slotAllowance);
-      if (value.length > limit) {
-        omissionReason = value.length > MAX_TOOL_RESULT_CHARS ?
-          'Tool result omitted: per-result limit exceeded' :
-          'Tool result omitted: budget reserved for other results';
-        omission = structuredOmission(omissionReason, slotAllowance);
-        value = omission;
-        if (value === null) {
-          delete result.result;
-          delete result._structuredResult;
-          result.error = errorForReservedAllowance(TOOL_RESULT_ERROR_OMISSION, slotAllowance);
-          remainingChars -= result.error.length;
-          remainingData += slotAllowance - result.error.length;
-          continue;
-        }
-        remainingChars -= value.length;
-        remainingData += slotAllowance - value.length;
-      } else {
-        remainingChars -= value.length;
-        remainingData += slotAllowance - value.length;
-      }
-      result.result = value;
-      result._structuredResult = true;
-      continue;
-    }
-
-    limit = Math.min(MAX_TOOL_RESULT_CHARS, remainingData + slotAllowance);
-    if (limit <= 0) {
-      delete result.result;
-      delete result._structuredResult;
-      result.error = errorForReservedAllowance(TOOL_RESULT_ERROR_OMISSION, slotAllowance);
-      remainingChars -= result.error.length;
-      remainingData += slotAllowance - result.error.length;
-      continue;
-    }
-    if (value.length > limit) {
-      value = capPlainToolValue(value, limit);
-      if (value === null) {
-        delete result.result;
-        delete result._structuredResult;
-        result.error = errorForReservedAllowance(TOOL_RESULT_ERROR_OMISSION, slotAllowance);
-        remainingChars -= result.error.length;
-        remainingData += slotAllowance - result.error.length;
-        continue;
-      }
-    }
-    result.result = value;
-    remainingChars -= value.length;
-    remainingData -= value.length;
-    remainingData += slotAllowance;
-  }
-
-  if (options.includeCapNotice) { remainingChars -= TOOL_CAP_NOTICE.length; }
-
-  return Math.max(0, remainingChars);
+  return toolResults.capToolResults(results, remainingChars, options);
 }
 
 function buildSkippedToolResult(call, index, error) {
@@ -2289,284 +1526,53 @@ function buildSkippedToolResult(call, index, error) {
   };
 }
 
-function buildSkippedToolResults(toolCalls, error) {
-  var results = [];
-  var i;
+function planToolCallsByBudget(toolCalls, toolMap, remainingToolCalls, mcpToolCallCounts, options) {
+  var mergedOptions = {};
+  var key;
 
-  for (i = 0; i < toolCalls.length; i += 1) {
-    results.push(buildSkippedToolResult(toolCalls[i], i, error));
+  options = options || {};
+  for (key in options) {
+    if (Object.prototype.hasOwnProperty.call(options, key)) {
+      mergedOptions[key] = options[key];
+    }
   }
-
-  return results;
+  mergedOptions.buildSkipped = buildSkippedToolResult;
+  return toolLoop.planToolCallsByBudget(toolCalls, toolMap, remainingToolCalls,
+    mcpToolCallCounts, mergedOptions);
 }
 
-function planToolCallsByBudget(toolCalls, toolMap, remainingToolCalls, mcpToolCallCounts) {
-  var plan = [];
-  var runnableToolCalls = [];
-  var skippedCount = 0;
-  var consumedGlobal = 0;
-  var i;
-  var call;
-  var toolInfo;
-  var server;
-  var limit;
-  var limitKey;
-  var used;
+function mergePlannedToolResults(plan, runnableResults, options) {
+  var mergedOptions = {};
+  var key;
 
-  for (i = 0; i < toolCalls.length; i += 1) {
-    call = toolCalls[i] || {};
-
-    if (consumedGlobal >= remainingToolCalls) {
-      plan.push({ result: buildSkippedToolResult(call, i, 'Tool call budget exhausted') });
-      skippedCount += 1;
-      continue;
-    }
-
-    consumedGlobal += 1;
-    toolInfo = toolMap[call.name];
-    if (toolInfo && toolInfo.kind === 'mcp' && toolInfo.server && toolInfo.server.maxToolCalls !== null && toolInfo.server.maxToolCalls !== undefined) {
-      server = toolInfo.server;
-      limit = server.maxToolCalls;
-      limitKey = server.limitKey || server.label || server.displayLabel || 'mcp';
-      used = mcpToolCallCounts[limitKey] || 0;
-      if (used >= limit) {
-        plan.push({ result: buildSkippedToolResult(call, i, 'MCP server tool call budget exhausted') });
-        skippedCount += 1;
-        continue;
-      }
-      mcpToolCallCounts[limitKey] = used + 1;
-    }
-
-    runnableToolCalls.push(call);
-    plan.push({ run: true, call: call, index: i });
-  }
-
-  return {
-    plan: plan,
-    toolCalls: runnableToolCalls,
-    skippedCount: skippedCount,
-    noMoreTools: remainingToolCalls <= 0 || toolCalls.length >= remainingToolCalls
-  };
-}
-
-function mergePlannedToolResults(plan, runnableResults) {
-  var results = [];
-  var runnableIndex = 0;
-  var i;
-  var item;
-
-  for (i = 0; i < plan.length; i += 1) {
-    item = plan[i] || {};
-    if (item.run) {
-      results.push(runnableResults[runnableIndex] || buildSkippedToolResult(item.call, item.index || i, 'Tool call did not return a result'));
-      runnableIndex += 1;
-    } else {
-      results.push(item.result);
+  options = options || {};
+  for (key in options) {
+    if (Object.prototype.hasOwnProperty.call(options, key)) {
+      mergedOptions[key] = options[key];
     }
   }
-
-  return results;
+  mergedOptions.buildSkipped = buildSkippedToolResult;
+  return toolLoop.mergePlannedToolResults(plan, runnableResults, mergedOptions);
 }
 
 function appendTextToolResults(conversation, assistantText, results, noMoreTools, skippedCount) {
-  var content = 'Tool results:\n' + common.safeJson(sanitizeToolResults(results));
-  if (noMoreTools) {
-    content += '\n' + buildToolCapNotice(skippedCount);
-  } else {
-    content += '\nUse these results to answer the original request. If another tool is needed, respond only with the same tool_calls JSON shape.';
-  }
-  conversation.push({
-    role: 'assistant',
-    content: assistantText
-  });
-  conversation.push({
-    role: 'user',
-    content: content
-  });
-}
-
-function chatAssistantToolMessage(json, toolCalls) {
-  var message = getChoiceMessage(json) || {};
-  var output = {
-    role: 'assistant',
-    content: message.content !== undefined ? message.content : null
-  };
-  var i;
-  var call;
-
-  if (message.tool_calls && message.tool_calls.length) {
-    output.tool_calls = message.tool_calls;
-    return output;
-  }
-
-  output.tool_calls = [];
-  for (i = 0; i < toolCalls.length; i += 1) {
-    call = toolCalls[i] || {};
-    output.tool_calls.push({
-      id: call.id || call.call_id || call.name || ('call_' + (i + 1)),
-      type: 'function',
-      function: {
-        name: call.name,
-        arguments: typeof call.arguments === 'string' ? call.arguments : common.safeJson(call.arguments || {})
-      }
+  toolLoop.appendTextToolResults(conversation, assistantText, results, noMoreTools,
+    skippedCount, {
+      formatResults: sanitizeToolResults,
+      capNotice: buildToolCapNotice
     });
-  }
-
-  return output;
-}
-
-function buildMessagesAssistantReplay(json, toolCalls) {
-  var blocks = [];
-  var sawToolUse = false;
-  var content = json && json.content;
-  var block;
-  var item;
-  var call;
-  var i;
-
-  if (content && content.length) {
-    for (i = 0; i < content.length; i += 1) {
-      item = content[i] || {};
-      if (item.type === 'text' && typeof item.text === 'string' && item.text !== '') {
-        blocks.push({ type: 'text', text: item.text });
-      } else if (item.type === 'thinking' && typeof item.thinking === 'string') {
-        block = { type: 'thinking', thinking: item.thinking };
-        if (typeof item.signature === 'string' && item.signature) {
-          block.signature = item.signature;
-        }
-        blocks.push(block);
-      } else if (item.type === 'redacted_thinking' && typeof item.data === 'string' && item.data) {
-        blocks.push({ type: 'redacted_thinking', data: item.data });
-      } else if (item.type === 'tool_use' && typeof item.id === 'string' && item.id &&
-          typeof item.name === 'string' && item.name) {
-        sawToolUse = true;
-        blocks.push({
-          type: 'tool_use',
-          id: item.id,
-          name: item.name,
-          input: item.input && typeof item.input === 'object' ? item.input : {}
-        });
-      }
-    }
-  }
-
-  if (!sawToolUse && toolCalls && toolCalls.length) {
-    for (i = 0; i < toolCalls.length; i += 1) {
-      call = toolCalls[i] || {};
-      if (!call.name) {
-        continue;
-      }
-      blocks.push({
-        type: 'tool_use',
-        id: String(call.call_id || call.id || call.name),
-        name: call.name,
-        input: call.arguments && typeof call.arguments === 'object' ? call.arguments : {}
-      });
-    }
-  }
-
-  return blocks;
-}
-
-function messagesToolUseId(result, index, toolCalls) {
-  var call = toolCalls && toolCalls[index] ? toolCalls[index] : null;
-
-  if (result.call_id) {
-    return String(result.call_id);
-  }
-  if (result.id) {
-    return String(result.id);
-  }
-  if (result.name) {
-    return String(result.name);
-  }
-  if (call) {
-    return String(call.call_id || call.id || call.name);
-  }
-
-  return String(index + 1);
-}
-
-function appendMessagesToolResults(conversation, json, toolCalls, results, noMoreTools, skippedCount) {
-  var toolResultBlocks = [];
-  var i;
-  var result;
-
-  conversation.push({
-    role: 'assistant',
-    content: buildMessagesAssistantReplay(json, toolCalls)
-  });
-
-  for (i = 0; i < results.length; i += 1) {
-    result = results[i] || {};
-    toolResultBlocks.push({
-      type: 'tool_result',
-      tool_use_id: messagesToolUseId(result, i, toolCalls),
-      content: formatToolResultOutput(result)
-    });
-  }
-
-  if (noMoreTools) {
-    toolResultBlocks.push({ type: 'text', text: buildToolCapNotice(skippedCount) });
-  }
-
-  conversation.push({ role: 'user', content: toolResultBlocks });
 }
 
 function appendNativeToolResults(conversation, settings, json, toolCalls, results, noMoreTools, skippedCount) {
-  var i;
-  var result;
-
-  if (isMessagesEndpoint(settings)) {
-    appendMessagesToolResults(conversation, json, toolCalls, results, noMoreTools, skippedCount);
-    return;
-  }
-
-  if (isChatEndpoint(settings)) {
-    conversation.push(chatAssistantToolMessage(json, toolCalls));
-    for (i = 0; i < results.length; i += 1) {
-      result = results[i] || {};
-      conversation.push({
-        role: 'tool',
-        tool_call_id: result.call_id || result.id || result.name || String(i + 1),
-        content: formatToolResultOutput(result)
-      });
-    }
-    if (noMoreTools) {
-      conversation.push({
-        role: 'user',
-        content: buildToolCapNotice(skippedCount)
-      });
-    }
-    return;
-  }
-
-  if (json.output && json.output.length) {
-    for (i = 0; i < json.output.length; i += 1) {
-      conversation.push(json.output[i]);
-    }
-  } else {
-    conversation.push({
-      role: 'assistant',
-      content: extractResponseText(json)
+  toolLoop.appendNativeToolResults(conversation, settings, json, toolCalls, results,
+    noMoreTools, skippedCount, {
+      isMessages: isMessagesEndpoint,
+      isChat: isChatEndpoint,
+      getChoiceMessage: getChoiceMessage,
+      extractResponseText: extractResponseText,
+      formatResult: formatToolResultOutput,
+      capNotice: buildToolCapNotice
     });
-  }
-
-  for (i = 0; i < results.length; i += 1) {
-    result = results[i] || {};
-    conversation.push({
-      type: 'function_call_output',
-      call_id: result.call_id || result.id || result.name || String(i + 1),
-      output: formatToolResultOutput(result)
-    });
-  }
-
-  if (noMoreTools) {
-    conversation.push({
-      role: 'user',
-      content: buildToolCapNotice(skippedCount)
-    });
-  }
 }
 
 function appendToolResults(conversation, settings, json, assistantText, source, toolCalls, results, noMoreTools, skippedCount) {
@@ -2576,10 +1582,6 @@ function appendToolResults(conversation, settings, json, assistantText, source, 
   }
 
   appendTextToolResults(conversation, assistantText, results, noMoreTools, skippedCount);
-}
-
-function isNativeToolRequestError(error) {
-  return /^HTTP (400|404|422)/.test(String(error || ''));
 }
 
 function requestFinalAfterToolCap(requestId, settings, conversation, toolDefinitions, mode,
@@ -2615,21 +1617,35 @@ function requestFinalAfterToolCap(requestId, settings, conversation, toolDefinit
 }
 
 function completeWithTools(requestId, settings, conversation, toolDefinitions, toolMap, mode, round, usedToolCalls, mcpToolCallCounts, thinkingTrace, remainingToolResultChars, callback) {
-  var requestOptions = mode === 'native' ? { nativeTools: true, toolDefinitions: toolDefinitions } : {};
-  requestOptions.allowStream = !toolDefinitions.length && !Object.keys(toolMap).length;
+  var requestOptions = mode === 'native' && toolDefinitions.length ?
+    { nativeTools: true, toolDefinitions: toolDefinitions } : {};
   var completionContext = s_active_completion && s_active_completion.requestId === requestId ? s_active_completion : null;
+  var loopState;
 
+  requestOptions.allowStream = !toolDefinitions.length && !Object.keys(toolMap).length;
   if (!isCurrentCompletion(completionContext)) {
     return;
   }
-  mcpToolCallCounts = mcpToolCallCounts || {};
+  if (!completionContext.toolLoopState) {
+    completionContext.toolLoopState = toolLoop.createTurnState({
+      maxToolCalls: settings.MaxToolCalls,
+      usedToolCalls: usedToolCalls,
+      mcpToolCallCounts: mcpToolCallCounts || {}
+    });
+  }
+  loopState = completionContext.toolLoopState;
+  mcpToolCallCounts = loopState.mcpToolCallCounts;
+  usedToolCalls = Math.max(usedToolCalls || 0, loopState.dispatchedCalls || 0);
+  if (loopState.dispatchedCalls < usedToolCalls) {
+    loopState.dispatchedCalls = usedToolCalls;
+  }
   thinkingTrace = thinkingTrace || '';
-  remainingToolResultChars = typeof remainingToolResultChars === 'number' ? remainingToolResultChars : MAX_TOOL_RESULTS_TOTAL_CHARS;
+  remainingToolResultChars = typeof remainingToolResultChars === 'number' ? remainingToolResultChars : toolResults.MAX_TOOL_RESULTS_TOTAL_CHARS;
 
-  common.logDebug('tool loop mode=' + mode + ' round=' + round + ' availableTools=' + Object.keys(toolMap).length + ' usedToolCalls=' + usedToolCalls + ' maxToolCalls=' + settings.MaxToolCalls);
+  common.logDebug('tool loop mode=' + mode + ' round=' + round + ' availableTools=' + Object.keys(toolMap).length + ' usedToolCalls=' + usedToolCalls + ' attempted=' + loopState.attemptedCalls + '/' + loopState.attemptLimit + ' maxToolCalls=' + settings.MaxToolCalls);
   watch.progressSet(requestId, 'Writing reply', round === 0 ? completionContext.mcpUnavailableDetail || '' : 'with tool results');
   setModelRetryState(completionContext, settings, conversation, mode, thinkingTrace);
-  requestModel(settings, conversation, requestId, requestOptions, function(error, json) {
+  requestModel(settings, conversation, requestId, requestOptions, function(error, json, meta) {
     var assistantText;
     var batch;
     var toolCalls;
@@ -2637,17 +1653,34 @@ function completeWithTools(requestId, settings, conversation, toolDefinitions, t
     var remainingToolCalls;
     var noMoreTools;
     var skippedCount;
-    var skippedResults;
     var budgetPlan;
     var futureToolCallSlots;
+    var results;
+    var failure;
+    var blockedReason;
+    var errorMeta;
+    var forwardedKey;
+    var malformedError;
+    var malformedResults;
+    var extraCalls;
+    var session;
+    var toolStart;
 
     if (!isCurrentCompletion(completionContext)) {
       return;
     }
     if (error) {
-      callback(error, null, {
-        nativeUnsupported: mode === 'native' && round === 0 && usedToolCalls === 0 && isNativeToolRequestError(error)
-      });
+      errorMeta = meta;
+      if (errorMeta && errorMeta.nativeUnsupported === true) {
+        errorMeta = {};
+        for (forwardedKey in meta) {
+          if (Object.prototype.hasOwnProperty.call(meta, forwardedKey)) {
+            errorMeta[forwardedKey] = meta[forwardedKey];
+          }
+        }
+        errorMeta.nativeToolsSent = requestOptions.nativeTools === true;
+      }
+      callback(error, null, errorMeta);
       return;
     }
 
@@ -2657,84 +1690,147 @@ function completeWithTools(requestId, settings, conversation, toolDefinitions, t
       callback(null, parseResponse(json, settings.ShowThinking, thinkingTrace));
       return;
     }
+    failure = toolLoop.responseFailureReason(json);
+    blockedReason = failure ?
+      'Tool call blocked: response was truncated or failed (' + failure + ')' : '';
     batch = extractToolCallBatch(json, mode, toolMap);
     toolCalls = batch.calls;
     common.logDebug('llm response shape ' + summarizeResponseShape(json));
-    common.logDebug('tool loop source=' + (batch.source || 'none') + ' model textChars=' + assistantText.length + ' toolCalls=' + toolCalls.length);
+    common.logDebug('tool loop source=' + (batch.source || 'none') + ' model textChars=' + assistantText.length + ' toolCalls=' + toolCalls.length + ' blocked=' + (blockedReason ? '1' : '0'));
 
     if (!toolCalls.length) {
+      if (batch.malformed && mode === 'text') {
+        if (loopState.attemptedCalls < loopState.attemptLimit) {
+          loopState.attemptedCalls += 1;
+          malformedError = blockedReason || ('Tool call blocked: ' + batch.malformed);
+        } else {
+          malformedError = 'Tool call attempt limit reached';
+        }
+        malformedResults = [buildSkippedToolResult({
+          id: 'call_1',
+          call_id: 'call_1',
+          name: 'unknown'
+        }, 0, malformedError)];
+        remainingToolCalls = Math.max(0, settings.MaxToolCalls - usedToolCalls);
+        noMoreTools = remainingToolCalls <= 0 ||
+          loopState.attemptedCalls >= loopState.attemptLimit;
+        remainingToolResultChars = capToolResults(malformedResults, remainingToolResultChars, {
+          futureSlots: 0,
+          includeCapNotice: noMoreTools
+        });
+        appendTextToolResults(conversation, assistantText, malformedResults,
+          noMoreTools, 1);
+        if (noMoreTools) {
+          requestFinalAfterToolCap(requestId, settings, conversation,
+            toolDefinitions, mode, thinkingTrace, callback);
+          return;
+        }
+        completeWithTools(requestId, settings, conversation, toolDefinitions,
+          toolMap, mode, round + 1, usedToolCalls, mcpToolCallCounts, thinkingTrace,
+          remainingToolResultChars, callback);
+        return;
+      }
       callback(null, parseResponse(json, settings.ShowThinking, thinkingTrace));
       return;
     }
 
     thinkingTrace = appendToolRoundTrace(thinkingTrace, json, toolCalls, toolMap);
-
-    remainingToolCalls = settings.MaxToolCalls - usedToolCalls;
     originalToolCalls = toolCalls;
-    if (remainingToolCalls <= 0) {
-      skippedResults = buildSkippedToolResults(originalToolCalls);
-      remainingToolResultChars = capToolResults(skippedResults, remainingToolResultChars, {
-        futureSlots: 0,
-        includeCapNotice: true
+    remainingToolCalls = Math.max(0, settings.MaxToolCalls - usedToolCalls);
+    budgetPlan = planToolCallsByBudget(originalToolCalls, toolMap,
+      remainingToolCalls, mcpToolCallCounts, {
+        state: loopState,
+        blockedReason: blockedReason
       });
-      appendToolResults(conversation, settings, json, assistantText, batch.source, originalToolCalls, skippedResults, true, originalToolCalls.length);
-      requestFinalAfterToolCap(requestId, settings, conversation, toolDefinitions, mode, thinkingTrace, callback);
-      return;
-    }
-    budgetPlan = planToolCallsByBudget(originalToolCalls, toolMap, remainingToolCalls, mcpToolCallCounts);
     toolCalls = budgetPlan.toolCalls;
     noMoreTools = budgetPlan.noMoreTools;
     skippedCount = budgetPlan.skippedCount;
     if (skippedCount > 0) {
-      common.logDebug('tool loop budget skipped=' + skippedCount + ' runnable=' + toolCalls.length + ' requested=' + originalToolCalls.length + ' remaining=' + remainingToolCalls);
+      common.logDebug('tool loop blocked=' + skippedCount + ' runnable=' + toolCalls.length + ' requested=' + originalToolCalls.length + ' remaining=' + remainingToolCalls + ' attempted=' + loopState.attemptedCalls + '/' + loopState.attemptLimit);
     }
     if (toolCalls.length) {
       completionContext.toolsStarted = true;
     }
-    var toolStart = Date.now();
-    var extraCalls = 0;
-    var session = completionContext.codeMode;
-    if (session) {
+    toolStart = Date.now();
+    extraCalls = 0;
+    session = completionContext.codeMode;
+    if (session && toolCalls.length) {
       // Reserve one slot per outer call. Its first nested call uses that slot.
       session.dispatch = function(name, input, included, done) {
         var available = remainingToolCalls - originalToolCalls.length - extraCalls;
         var call = { name: name, arguments: input };
         var plan;
+        var row;
         if (!isCurrentCompletion(completionContext)) { return; }
         if (!included && available <= 0) { done({ error: 'Tool call budget exhausted' }); return; }
-        if (!included) { extraCalls += 1; }
         if (!Object.prototype.hasOwnProperty.call(session.hostTools, name)) {
           done({ error: 'Unknown or unavailable tool' });
           return;
         }
-        plan = planToolCallsByBudget([call], session.hostTools, 1, mcpToolCallCounts);
+        plan = planToolCallsByBudget([call], session.hostTools, 1, mcpToolCallCounts, {
+          state: loopState,
+          consumeGlobal: false
+        });
         if (!plan.toolCalls.length) { done(plan.plan[0].result); return; }
-        tools.runToolCalls(requestId, [call], session.hostTools, function(rows) { done(rows[0]); });
+        if (!included) { extraCalls += 1; }
+        tools.runToolCalls(requestId, plan.toolCalls, session.hostTools, function(rows) {
+          row = mergePlannedToolResults(plan.plan, [rows && rows[0]], {
+            state: loopState
+          })[0];
+          done(row);
+        });
       };
+    }
+    if (!toolCalls.length) {
+      results = mergePlannedToolResults(budgetPlan.plan, [], {
+        state: loopState
+      });
+      remainingToolResultChars = capToolResults(results, remainingToolResultChars, {
+        futureSlots: 0,
+        includeCapNotice: noMoreTools
+      });
+      common.logDebug('tool loop results=' + results.length + ' skipped=' + skippedCount);
+      appendToolResults(conversation, settings, json, assistantText, batch.source,
+        originalToolCalls, results, noMoreTools, skippedCount);
+      if (noMoreTools) {
+        requestFinalAfterToolCap(requestId, settings, conversation,
+          toolDefinitions, mode, thinkingTrace, callback);
+        return;
+      }
+      completeWithTools(requestId, settings, conversation, toolDefinitions,
+        toolMap, mode, round + 1, usedToolCalls, mcpToolCallCounts, thinkingTrace,
+        remainingToolResultChars, callback);
+      return;
     }
     tools.runToolCalls(requestId, toolCalls, toolMap, function(results) {
       if (settings.PerformanceDiagnostics) { common.logDebug('performance toolBatchMs=' + (Date.now() - toolStart)); }
       if (!isCurrentCompletion(completionContext)) {
         return;
       }
-      results = mergePlannedToolResults(budgetPlan.plan, results);
-      usedToolCalls += extraCalls;
-      remainingToolCalls -= extraCalls;
-      if (usedToolCalls + results.length >= settings.MaxToolCalls) {
-        noMoreTools = true;
-      }
-      futureToolCallSlots = noMoreTools ? 0 : Math.max(0, remainingToolCalls - results.length);
+      results = mergePlannedToolResults(budgetPlan.plan, results, {
+        state: loopState
+      });
+      usedToolCalls = loopState.dispatchedCalls + extraCalls;
+      loopState.dispatchedCalls = usedToolCalls;
+      remainingToolCalls = Math.max(0, settings.MaxToolCalls - usedToolCalls);
+      noMoreTools = budgetPlan.noMoreTools || remainingToolCalls <= 0 ||
+        loopState.attemptedCalls >= loopState.attemptLimit;
+      futureToolCallSlots = noMoreTools ? 0 : Math.max(0, remainingToolCalls);
       remainingToolResultChars = capToolResults(results, remainingToolResultChars, {
         futureSlots: futureToolCallSlots,
         includeCapNotice: noMoreTools
       });
       common.logDebug('tool loop results=' + results.length + ' skipped=' + skippedCount);
-      appendToolResults(conversation, settings, json, assistantText, batch.source, originalToolCalls, results, noMoreTools, skippedCount);
+      appendToolResults(conversation, settings, json, assistantText, batch.source,
+        originalToolCalls, results, noMoreTools, skippedCount);
       if (noMoreTools) {
-        requestFinalAfterToolCap(requestId, settings, conversation, toolDefinitions, mode, thinkingTrace, callback);
+        requestFinalAfterToolCap(requestId, settings, conversation,
+          toolDefinitions, mode, thinkingTrace, callback);
         return;
       }
-      completeWithTools(requestId, settings, conversation, toolDefinitions, toolMap, mode, round + 1, usedToolCalls + results.length, mcpToolCallCounts, thinkingTrace, remainingToolResultChars, callback);
+      completeWithTools(requestId, settings, conversation, toolDefinitions,
+        toolMap, mode, round + 1, usedToolCalls, mcpToolCallCounts, thinkingTrace,
+        remainingToolResultChars, callback);
     });
   });
 }
@@ -2742,18 +1838,24 @@ function completeWithTools(requestId, settings, conversation, toolDefinitions, t
 function finishToolCompletion(context, settings, conversation, toolDefinitions, toolMap,
                               mode, completionError, text, meta) {
   var toolInstructions;
+  var canFallback;
 
   if (!isCurrentCompletion(context)) {
     return;
   }
-  if (completionError && meta && meta.nativeUnsupported) {
+  canFallback = completionError && meta && meta.nativeUnsupported === true &&
+    meta.nativeToolsSent === true && mode === 'native' &&
+    toolDefinitions && toolDefinitions.length > 0 &&
+    !(context.toolLoopState && context.toolLoopState.dispatchedCalls > 0);
+  if (canFallback) {
     common.logDebug('native tool request rejected; retrying text tool fallback');
     markNativeToolsUnsupported(settings);
     toolInstructions = buildToolInstructions(toolDefinitions, settings.MaxToolCalls, false);
     conversation = buildConversation(settings, context.userText, toolInstructions,
-        context.historyAtStart);
+        context.historyAtStart, context.audio);
+    delete context.toolLoopState;
     completeWithTools(context.requestId, settings, conversation, toolDefinitions, toolMap,
-        'text', 0, 0, {}, '', MAX_TOOL_RESULTS_TOTAL_CHARS,
+        'text', 0, 0, {}, '', toolResults.MAX_TOOL_RESULTS_TOTAL_CHARS,
         function(error, answer, fallbackMeta) {
           finishToolCompletion(context, settings, conversation, toolDefinitions, toolMap,
               'text', error, answer, fallbackMeta);
@@ -2768,15 +1870,22 @@ function finishToolCompletion(context, settings, conversation, toolDefinitions, 
 }
 
 function startCompletion(context, settings) {
+  // Protocol negotiation belongs to this completion, never to stored settings.
+  settings = shallowCopySettings(settings);
+  // One system message precedes history. Later tool and recovery instructions
+  // also use role=user, so the last user message is not a reliable boundary.
+  settings._turnStart = 1 + context.historyAtStart.length;
   // Resolve a versioned provider base before building prompts, tools or retries.
   var base = /^(https?:\/\/[^\/?#\s]+(?:\/[^?#]*)?\/v\d+)\/*([?#].*)?$/i.exec(common.trim(settings.Endpoint));
   if (base) {
-    settings = shallowCopySettings(settings);
     var protocol = isExplicitApiMode(settings) ? endpointProtocol(settings) : 'chat';
     settings.Endpoint = base[1] + CANONICAL_SUFFIX_BY_PROTOCOL[protocol] + (base[2] || '');
   }
   var requestId = context.requestId;
-  if (settings.PerformanceDiagnostics) { watch.startMetrics(requestId); }
+  if (settings.PerformanceDiagnostics) {
+    context.metrics = { rounds: 0, input: null, output: null, discoveryMs: 0 };
+    watch.startMetrics(requestId);
+  }
   var userText = context.userText;
   var conversation;
   var toolInstructions;
@@ -2790,17 +1899,27 @@ function startCompletion(context, settings) {
     return;
   }
 
-  if (!settings.ApiKey) {
+  var headers = parseHeaders(settings.ProviderHeadersJson, settings.Endpoint);
+  if (headers.error) {
+    failCompletionContext(context, headers.error);
+    return;
+  }
+  if (!settings.ApiKey && !context.audio && !headers.rows.length) {
     context.retryKind = 'setup';
     failCompletionContext(context, 'API key missing. Open settings on phone.');
     return;
   }
 
+  if (!settings.PreserveChats) {
+    // A turn excluded from storage must not join two unrelated saved segments.
+    s_saved_chat_history = [];
+    s_active_chat_id = null;
+  }
   if (settings.MaxToolCalls <= 0) {
     common.logDebug('tools disabled maxToolCalls=0');
-    conversation = buildConversation(settings, userText, '', context.historyAtStart);
+    conversation = buildConversation(settings, userText, '', context.historyAtStart, context.audio);
     completeWithTools(requestId, settings, conversation, [], {}, 'text', 0, 0, {}, '',
-        MAX_TOOL_RESULTS_TOTAL_CHARS, function(completionError, text) {
+        toolResults.MAX_TOOL_RESULTS_TOTAL_CHARS, function(completionError, text) {
           finishToolCompletion(context, settings, conversation, [], {}, 'text',
               completionError, text, null);
         });
@@ -2811,7 +1930,10 @@ function startCompletion(context, settings) {
   context.discoveryPending = true;
   var discoveryStart = Date.now();
   tools.discoverPhoneTools(settings, requestId, function(error, discoveredTools, toolMap, unavailableServers) {
-    if (settings.PerformanceDiagnostics) { common.logDebug('performance discoveryMs=' + (Date.now() - discoveryStart)); }
+    if (context.metrics) {
+      context.metrics.discoveryMs = Date.now() - discoveryStart;
+      common.logDebug('performance discoveryMs=' + context.metrics.discoveryMs);
+    }
     var mode;
     var unavailableDetail;
 
@@ -2833,19 +1955,19 @@ function startCompletion(context, settings) {
         context.mcpUnavailableDetail = unavailableDetail;
       }
       conversation = buildConversation(settings, userText, toolInstructions,
-          context.historyAtStart);
+          context.historyAtStart, context.audio);
       common.logDebug('tools discover done tools=' + discoveredTools.length + ' nativeUnsupported=' + (isNativeToolsUnsupported(settings) ? '1' : '0'));
       watch.progressDone(requestId, 'Tools loaded', context.codeMode ? 'Code Mode' : discoveredTools.length + ' tools');
-      mode = isNativeToolsUnsupported(settings) ? 'text' : 'native';
+      mode = !discoveredTools.length || isNativeToolsUnsupported(settings) ? 'text' : 'native';
       completeWithTools(requestId, settings, conversation, discoveredTools, toolMap, mode,
-          0, 0, {}, '', MAX_TOOL_RESULTS_TOTAL_CHARS,
+          0, 0, {}, '', toolResults.MAX_TOOL_RESULTS_TOTAL_CHARS,
           function(completionError, text, meta) {
             finishToolCompletion(context, settings, conversation, discoveredTools, toolMap,
                 mode, completionError, text, meta);
           });
     }
 
-    if (!settings.CodeMode) { begin(); return; }
+    if (!settings.CodeMode || !discoveredTools.length) { begin(); return; }
     var session = codeMode.create(discoveredTools, function() { return isCurrentCompletion(context); });
     context.codeMode = session;
     session.start(function(ok) {
@@ -3059,15 +2181,33 @@ function retryCompletion(requestId, failedRequestId) {
   return false;
 }
 
-function requestCompletion(requestId, userText) {
+function requestCompletion(requestId, userText, wav) {
   var settings = common.loadSettings();
   var previousContext = s_active_completion;
   var completionContext;
 
   clearCompletionTimers(previousContext);
   s_retry_capsule = null;
-  completionContext = createCompletionContext(requestId, userText, copyChatHistory(s_chat_history));
+  completionContext = createCompletionContext(requestId, userText, s_chat_history);
   activateCompletion(completionContext);
+  if (wav) {
+    completionContext.audio = wav;
+    if (!settings.AudioMode || !common.trim(settings.AudioEndpoint) || !common.trim(settings.AudioModel)) {
+      failCompletionContext(completionContext, 'Direct Audio is not configured.');
+      return;
+    }
+    settings = shallowCopySettings(settings);
+    settings.Endpoint = common.trim(settings.AudioEndpoint);
+    settings.ApiKey = common.trim(settings.AudioApiKey);
+    settings.ProviderHeadersJson = settings.AudioHeadersJson || '[]';
+    settings.Model = common.trim(settings.AudioModel);
+    settings.MainProviderId = settings.AudioProviderId;
+    // Discovery metadata belongs to the text model, not the recording model.
+    settings.ContextWindow = 0;
+    settings.ModelCompatibility = 'auto';
+    delete settings.NativeToolsSupported;
+    settings.ApiMode = 'chat-completions';
+  }
   startCompletion(completionContext, settings);
 }
 

@@ -1,4 +1,5 @@
 var common = require('./settings');
+var conversation = require('./conversation');
 
 var STORE_KEY = 'llm_thing_saved_chats_v1';
 var MAX_SAVED_CHATS = 20;
@@ -18,29 +19,7 @@ function generateId() {
 }
 
 function copyMessages(messages) {
-  var result = [];
-  var i;
-  var message;
-  var role;
-
-  messages = messages || [];
-  for (i = 0; i < messages.length; i += 1) {
-    message = messages[i] || {};
-    role = message.role;
-    if (role !== 'user' && role !== 'assistant') {
-      continue;
-    }
-    result.push({
-      role: role,
-      content: common.truncate(String(message.content || ''), common.MAX_CHAT_HISTORY_MESSAGE_CHARS)
-    });
-  }
-
-  while (result.length > common.MAX_CHAT_HISTORY_MESSAGES) {
-    result.splice(0, 2);
-  }
-
-  return result;
+  return conversation.copyLegacyMessages(messages);
 }
 
 function firstUserPrompt(messages) {

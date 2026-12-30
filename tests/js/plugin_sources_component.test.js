@@ -6,7 +6,7 @@ var fs = require('node:fs');
 var path = require('node:path');
 var JSDOM = require('jsdom').JSDOM;
 var vm = require('node:vm');
-var component = require('../../src/pkjs/plugin_sources_component');
+var component = require('../legacy/plugin_sources_component');
 
 var catalogue = [
   { plugin: '00000000-0000-0000-0001-000000000007', pluginName: 'Calendar <img src=x>', category: 'event', item: 'today', properties: ['title', 'start'] },

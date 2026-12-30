@@ -7,10 +7,9 @@ sources, and remote MCP servers.
 
 ## Requirements
 
-- Pebble SDK and `pebble` command-line tool
-- Plugin-source support requires Pebble SDK 4.44 or newer, `pebble` 5.1.0 or
-  newer, and the latest Pebble mobile app
-- Node.js `^20.19.0`, `^22.13.0`, or `>=24.0.0` for automated tests
+- Pebble SDK 4.44 or newer, `pebble` 5.1.0 or newer, and a current Pebble
+  mobile app with bundled `configPage` and PKJS `configmessage` support
+- Node.js `^20.19.0`, `^22.13.0`, or `>=24.0.0` for building settings and running tests
 - A host C compiler such as Clang or GCC for watch-core unit tests
 
 Install the test dependency once with:
@@ -70,10 +69,58 @@ built-bundle smoke test on each push and pull request. Known regressions should
 be recorded as `test.todo` cases until fixed; the current suite has no TODO
 cases.
 
+## Settings
+
+The settings page ships inside the PBW. It talks directly to PebbleKit JS
+on your phone. Update the Pebble mobile app if the page won't open. There
+is no hosted page or fallback to the old URL-based settings flow.
+
+Open **Providers** to set up a connection, then choose **Model**. Tap a
+section to expand it. Closing a section keeps your edits. Tap **Save Settings**
+to apply them.
+
+Updates reuse the phone's saved settings. If the main record is missing
+or unreadable JSON, the app checks for the old Clay form on the same phone.
+It keeps that copy until you save successfully. Clearing the app's phone
+storage can remove both copies. Backups omit credentials.
+
+- **Conversation**: edit the system prompt, show thinking and token counts, or manage chat history.
+- **Watch**: change text size, colors, scrolling, alerts and Quick Launch.
+- **Tools & memory**: choose built-in tools, manage memories, connect plugins and add MCP servers.
+- **Advanced**: set API mode, token limits, reasoning effort, timeouts, streaming and diagnostics.
+- **Backup**: export or restore settings.
+- **Experimental**: configure microphone input and spoken replies. Turn on a feature to see its model and playback options.
+
+With LLM Thing open on your watch, preview font size, colors and response
+buzz before saving. The watch restores its previous appearance after 15
+seconds, even if the phone disconnects. Saving during a preview applies
+your settings immediately.
+
 ## Model Providers
 
-The default endpoint uses the OpenAI Responses API. `API Mode` controls request
-shape:
+The initial saved provider uses the OpenCode Go API base URL
+(`https://opencode.ai/zen/go/v1`). Use **Providers** in settings to save
+multiple named providers once. Each provider stores its endpoint URL, API key,
+optional **Extra Request Headers**, and a comma-separated model list. Tap
+**Refresh Models** on a provider to fetch its model list using that provider's
+key and headers. The phone makes requests while the page stays open. Testing
+a connection or refreshing a list does not save the draft. A successful
+model list request does not guarantee that a model can answer chat requests.
+Use **Add header** for any name and value; remove rows to stop sending them.
+Headers do not use provider presets.
+
+Saved keys, tokens and header values appear as empty fields with a saved
+value hint. Leave them untouched to keep them. Enter replacements when
+changing a provider's origin or an MCP server's URL. **Test MCP** checks
+the connection and lists allowed tools without running them. **Refresh
+Plugins** updates the local catalogue without saving.
+
+Choose a model from any saved provider under **Model** for normal requests.
+**Experimental** settings are off by default: normal dictation and the selected
+model work without audio. Under **Experimental**, enable **Direct
+Audio** and optionally choose a different saved provider and model for
+recordings. Legacy single-provider settings migrate automatically when settings
+are opened. API Mode controls request shape:
 
 - `Auto` infers the protocol from the configured endpoint suffix:
   `/responses` uses Responses, `/chat/completions` uses Chat Completions, and
@@ -88,13 +135,10 @@ shape:
   `max_tokens`, Anthropic-shaped tools) authenticated with `x-api-key` and an
   `anthropic-version` header; it expects a compatible `/v1/messages`-style
   endpoint.
-- When `Auto` is selected and the configured path ends in one of the three
-  known suffixes above, an exact HTTP 500 rotates the same request across the
-  other protocol endpoints once each. The first successful protocol is
-  remembered per normalized provider endpoint/base path and model so later
-  requests try it first.
-  Other 5xx statuses, network errors, timeouts, HTTP 408, and HTTP 429 keep
-  the normal single retry on the same endpoint instead of rotating.
+- In `Auto`, explicit evidence of an unsupported endpoint can trigger a switch
+  between the three known paths. The phone remembers a validated route for
+  that provider and model. Tool calls and results use the same protocol
+  throughout the turn. HTTP 500 retries the original endpoint once.
 - `Max Output Tokens` sends the provider-specific output limit when nonzero.
 - `Reasoning Effort` sends a Responses reasoning-effort hint. Thinking display
   remains controlled separately.
@@ -107,34 +151,58 @@ shape:
   call, useful when a task needs time to finish before the next tool call.
 
 **Stream Responses** is experimental and off by default. It can send plain
-text to the watch during generation on tool-free Responses requests with
+text to the watch during generation on tool-free Chat Completions and Responses requests with
 Show Thinking disabled. Other requests use buffered HTTP. The phone checks
 for incremental XHR support, skips reasoning events and waits for the final
 response when markup appears. It resumes delivery from the acknowledged
 prefix when possible. A rejected stream option or incomplete stream can
 cause one additional buffered model request.
 
-Model network errors,
-timeouts, HTTP 408, HTTP 429, and HTTP 5xx responses are retried once as
-described above. `Retry-After` accepts seconds or an HTTP date, capped at five seconds. Ordinary HTTP 4xx
-responses are not retried. Unsupported native function tools are remembered for
-five minutes by endpoint, API mode, and model so later requests skip the failed
-native attempt.
+The phone retries network errors, timeouts, HTTP 408, HTTP 429, and HTTP 5xx
+once. `Retry-After` accepts seconds or an HTTP date, capped at five seconds.
+Ordinary HTTP 4xx errors end the request. A specific rejection of native
+function tools enables text fallback for five minutes for that endpoint,
+API mode and model. An unrelated bad request leaves tool support unchanged.
+
+The phone can ask for one more answer when a model returns only reasoning,
+no text, or a partial answer at its output limit. This recovery request has
+no tools. If generation still falls short, check the output limit and the
+model's reasoning settings.
 
 Official OpenAI Responses requests use `store: false`. Reasoning requests also
 request encrypted reasoning content so tool-loop replay remains stateless.
 Compatible third-party endpoints do not receive these OpenAI-specific fields.
 
-Model choices load from the phone's saved cache when settings open, so showing
-settings does not wait for a provider request. Tap **Refresh Models** to load
-the list using the endpoint and key currently in the form. Choose a model
-or enter a custom ID, then tap **Save Settings** to save the selection and
-cache the list. If the provider blocks requests from the settings page,
-use **Save & load via phone** and reopen settings. Cached lists are bounded
-and scoped to the configured models
-endpoint and API credential identity; raw API keys are not stored in the model
-cache. Failed refreshes retain the last successful list and show failure status
-when settings reopen.
+Provider credentials, headers and model lists stay on the phone. Neither they
+nor legacy header fields are included in settings backups or watch settings.
+The automatic OpenCode session header remains separate.
+
+### Context and smaller models
+
+The phone budgets the system prompt, conversation, tool schemas and results
+together and reserves space for generation. It estimates token counts from
+text length. Actual counts vary by language and tokenizer. A model's reported
+context length takes precedence over the default estimate.
+
+| Model compatibility | When the model reports no context length | Text estimate |
+| --- | ---: | --- |
+| Auto | 8,192 tokens | 3 characters per token for unknown or small windows, 4 above 4,096 tokens |
+| Compact | 8,192 tokens | 3 characters per token |
+| Standard | 8,192 tokens | 4 characters per token |
+
+Auto and Compact use the same budget when the context length is unknown.
+For reported windows above 4,096 tokens, Compact allows less history than Auto.
+
+The phone drops oldest turns first, keeping the current question together
+with its tool calls and results. This affects outgoing requests only. If the
+question and enabled tools alone exceed the budget, disable unnecessary
+tools or reduce **Max Output Tokens**. A smaller tool catalogue also gives
+the model fewer choices on each round.
+
+Saving a different main provider starts a fresh conversation. Saved chats
+remain available. Opening a saved chat explicitly restores its context for
+the selected provider. Turning off **Preserve Chats** stops saving new turns;
+the current conversation can still use them until you start a new chat.
 
 Chat history is limited by message count, per-message length, and a 12,000
 character total. Tool output is also capped per result and across each request.
@@ -181,6 +249,11 @@ server remain disabled until enabled in settings. Plugin sources and actions
 are independently opt-in. Sources are selected by plugin UUID, category, and
 item. Actions are selected by plugin UUID and action name. Use each MCP server's
 allowed-tool list and per-request call limit to constrain automatic execution.
+
+In native mode the phone accepts structured calls only. Text fallback
+requires a complete JSON object containing `tool_calls`. Examples embedded
+in prose cannot invoke tools. Incomplete generations cannot authorize
+actions. Keep confirmation enabled for plugin actions that change data.
 
 Within a model tool batch, up to two independent reads can run together.
 This includes `web_fetch` and MCP tools explicitly listed in **Independent
@@ -336,10 +409,12 @@ retry actions are rejected.
 ## Watch Transport
 
 Phone responses are limited to 6,000 characters or fewer at larger font sizes.
-Formatted text has a separate 7,500-byte budget before style closers and
+With **Show Thinking** enabled, the phone shortens reasoning first to make
+room for the answer. Formatted text has a separate 7,500-byte budget before style closers and
 the truncation notice, leaving room for the prompt. Chunks contain at most
-400 UTF-8 bytes without splitting surrogate pairs. AppMessage sends retry up to
-three attempts. Response chunks carry sequence indexes so the watch ignores
+400 UTF-8 bytes without splitting surrogate pairs. The phone waits up to five
+seconds for each AppMessage acknowledgement and makes up to three attempts.
+Response chunks carry sequence indexes so the watch ignores
 duplicates caused by retries, and transfer failures terminate the request with
 an error instead of leaving progress active. The watch debounces full text
 measurement while chunks arrive and performs a final layout when the response
@@ -350,11 +425,107 @@ Saved chats use transfer IDs and packet indexes. The phone sends up to six
 titles per packet. BACK cancels a load. After 15 seconds without a packet,
 the watch reports failure instead of waiting indefinitely.
 
-Enable **Performance Diagnostics** to log model and tool timings, MCP cache
-hits, cached token counts when available, queue depth, message counts and
-watch text measurements. `firstChunkAckMs` measures time to the first watch
-acknowledgement, not screen paint. With streaming, transfer time includes
+Enable **Performance Diagnostics** to log model and tool timings, effective
+protocol, tool mode, usage reported by the provider, MCP cache hits, queue
+depth, message counts and watch text measurements. If the provider omits a
+token count, the log shows zero. `firstChunkAckMs` measures time to the first
+watch acknowledgement. Screen rendering can take longer. With streaming, transfer time includes
 generation after the first chunk.
+
+### Comparing models
+
+1. Check the selected provider and model. Start a new chat and pin the API
+   mode supported by the server. Set **Max Tool Calls** to zero. Turn off
+   streaming, thinking display and speech. Ask a short question with a
+   known answer.
+2. Repeat with the same prompt and a fresh chat. Change only one setting
+   at a time. Try Memory alone, then Timeline alone, before enabling a
+   larger catalogue. Compare input tokens and model time.
+3. Switch back to Auto and check the effective protocol. If a tool was
+   used, check that the next round consumed its result. Compare the finish
+   reason with the truncation notice on the watch.
+4. Enable streaming or speech last. Compare model time with first chunk
+   acknowledgement and transfer time to locate delays.
+
+Use synthetic prompts for comparisons. Keep logs local and remove sensitive
+details before sharing them.
+
+## Direct audio and spoken replies (experimental)
+
+Under **Experimental**, enable **Direct Audio**, select a provider and model and grant
+**Microphone** on the app's Pebble permission page. Leave the audio provider as
+None and Direct Audio off to keep normal dictation and the top-level model.
+Use current firmware and a companion with `mic_stream_to_phone_start` support.
+Each provider has its own endpoint, key and headers.
+
+Press SELECT, wait for **Listening**, speak, then press SELECT again to send.
+BACK or a 30-second timeout discards the recording. The phone first transcribes each recording using the audio provider's
+`/v1/audio/transcriptions` endpoint, then sends the WAV as base64 `input_audio`
+with chat context and tool definitions. The transcript becomes the user turn in
+conversation history so follow-up questions retain what was said. If
+transcription is unavailable, the app still continues with `[Voice message]` as
+the history placeholder. History stores the transcript (or placeholder) and the
+text answer or reply transcript. The endpoint and model must support audio input
+and tool calling for tools to work. A transcription-only endpoint cannot answer
+these requests.
+
+**Spoken Replies** requests `modalities: ["text", "audio"]` and WAV output
+from the audio model. Modes that return inline
+`choices[0].message.audio.data` play directly. For llama.cpp models such as
+LFM3-Audio, where Chat Completions returns text, the app requests WAV speech
+from the same provider's `/v1/audio/speech` endpoint using the returned text.
+Leave **Reply voice** blank for the provider default. **Load Voices** asks
+the selected model's `/props` endpoint for voice IDs. If the provider
+doesn't list voices, enter an exact ID manually. For example, Zonos 3 Mini
+accepts `Wyatt_en-American_M_1` and rejects `male`. Playback
+supports 16-bit PCM WAV or explicit `pcm16` (24 kHz mono by default). The phone
+converts up to 30 seconds to 8 kHz mono ADPCM for the watch. Playback requires
+`emery` or `flint`.
+
+**Confirm Before Playing** applies to all spoken replies. SELECT plays and
+BACK skips; after 45 seconds the prompt dismisses without playing. With
+confirmation off, spoken replies play automatically. BACK stops playback.
+**Speaker Volume** selects the playback volume for spoken replies and Custom
+Text-to-Speech: 15%, 30%, 45% (medium, the previous default), 60%, 75%, 90%, or
+100%. Quiet Time and system mute apply. Direct Audio, Spoken Replies and
+confirmation all default to off.
+
+**Custom Text-to-Speech** sends final text replies through a saved provider's
+`/v1/audio/speech` endpoint and plays the returned WAV on the watch speaker.
+Enable it under **Experimental** and choose the provider and
+model with the same selector used for the audio and transcription providers.
+**Reply voice** is sent when set; blank leaves the provider default. **Confirm
+Before Playing** and **Speaker Volume** apply to these replies too. **Custom
+speech prompt** is
+appended to the system prompt while Custom Text-to-Speech is on, for example to
+ask for short replies suited to speech. Text delivery proceeds without
+waiting for synthesis. Only the answer goes to the speech provider, even
+when the watch displays reasoning. Speech synthesis times out after at most
+30 seconds. Starting another request cancels pending synthesis.
+
+Experimental features are mutually exclusive where they would conflict:
+
+- **Direct Audio** and **Custom Transcription** are exclusive recording modes.
+- **Direct Audio** and **Custom Text-to-Speech** are exclusive.
+- **Spoken Replies** requires Direct Audio and is exclusive with Custom Text-to-Speech.
+- **Custom Transcription** and **Custom Text-to-Speech** can be combined for a
+  full voice loop using the top-level text model.
+- Custom Text-to-Speech can also speak replies while normal dictation is used.
+
+With all experimental toggles off and no audio/transcription/speech provider
+selected, normal dictation, text replies, and the top-level model work as
+before.
+
+**Custom Transcription** replaces Pebble dictation with a recording sent to a
+saved provider and model. Enable it under **Experimental** and
+choose the provider/model with the same selector used for the audio provider.
+When Direct Audio is off, SELECT records from the watch microphone, the phone
+uploads WAV to that provider's `/v1/audio/transcriptions` endpoint, and the
+resulting transcript is sent as a normal text prompt to the top-level model.
+Microphone permission and current firmware are required. Direct Audio takes
+precedence if both are enabled. If transcription is unavailable or empty, the
+watch shows an error and does not call the top-level model. With Custom
+Transcription and Direct Audio off, normal Pebble dictation is unchanged.
 
 ## Response Sound
 
@@ -382,9 +553,10 @@ orientation, and light records are not exposed.
 
 ## Settings Backup
 
-**Settings Backup** in the app settings copies all non-secret settings to the
-clipboard as JSON and can import a pasted backup. API keys, MCP authorization
-tokens, custom header values, and Pebble Memory notes are not exported. Import
+**Backup** in the app settings copies non-secret settings to the
+clipboard as JSON and can import a pasted backup. API keys, saved providers,
+MCP authorization tokens, custom header values, and Pebble Memory notes are not
+exported. Import
 fills the configuration form; tap **Save Settings** to apply it. Imported API
 keys are ignored, and existing MCP credentials are kept for servers with a
 matching URL when the imported values are blank. Endpoint URLs are exported as
@@ -406,18 +578,33 @@ and scope API/MCP credentials to the minimum permissions needed.
   unit tests.
 - `src/c/speaker_feedback.c`: optional completion sound playback and cleanup.
 - `src/pkjs/index.js`: Pebble event and configuration entrypoint.
-- `src/pkjs/model.js`: API request shaping, response parsing, chat history,
-  reasoning, and tool-call orchestration.
-- `src/pkjs/tools.js`: MCP, geolocation, Timeline, and health tools.
+- `src/pkjs/model.js`: completion lifecycle, cancellation, retries and tool rounds.
+- `src/pkjs/provider_routes.js`, `model_transport.js`, `model_request.js` and
+  `model_response.js`: endpoint selection, compatibility, wire formats and
+  provider response handling.
+- `src/pkjs/context_budget.js`, `conversation.js` and `retry_state.js`:
+  request limits, history and bounded recovery snapshots.
+- `src/pkjs/tool_loop.js`, `tool_validation.js` and `tool_results.js`:
+  dispatch policy, argument validation, result budgets and replay.
+- `src/pkjs/tools.js`: MCP, plugin and built-in tool implementations.
+- `src/pkjs/response_stream.js`: incremental text events.
+- `src/pkjs/audio_input.js`, `audio_codec.js` and `speech.js`: recording,
+  transcription, audio conversion and speech synthesis.
 - `src/pkjs/watch.js`: request lifecycle, response formatting, progress, and
   AppMessage queueing/chunking.
 - `src/pkjs/settings.js`: defaults, normalization, and settings persistence.
 - `src/pkjs/chat_store.js`: saved-chat persistence and limits.
 - `src/pkjs/timeline_store.js`: LLM-created timeline pin persistence for
   full-replacement edits.
-- `src/pkjs/config.js`: Clay configuration schema.
-- `src/pkjs/mcp_servers_component.js`: custom MCP server configuration UI.
-- `src/pkjs/settings_io_component.js`: non-secret settings export/import UI.
+- `src/config/`: settings page HTML, CSS and browser JavaScript.
+- `src/pkjs/config.js`: static field definitions used by the settings page.
+- `scripts/build-config.js`: produces `config.html` for the PBW during
+  `pebble build`. Regenerate it separately with `npm run build:config`.
+- `src/pkjs/config_bridge.js`: PKJS message routing, preview and saving.
+- `src/pkjs/config_drafts.js`: credential handling and backup compatibility.
+- `src/pkjs/config_checks.js`: provider, voice and MCP discovery.
+- `tests/legacy/`: old Clay fixtures for regression tests. Clay is a
+  development dependency and stays out of the PBW.
 - `tests/js/`: phone-side unit, regression, contract, and DOM tests.
 - `tests/c/`: host-C unit tests.
 - `tests/integration/`: generated PebbleKit bundle smoke test.

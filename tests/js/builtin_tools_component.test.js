@@ -3,7 +3,7 @@
 var test = require('node:test');
 var assert = require('node:assert/strict');
 var JSDOM = require('jsdom').JSDOM;
-var component = require('../../src/pkjs/builtin_tools_component');
+var component = require('../legacy/builtin_tools_component');
 
 function createItem() {
   var dom = new JSDOM('<!doctype html><html><body>' + component.template + '</body></html>');

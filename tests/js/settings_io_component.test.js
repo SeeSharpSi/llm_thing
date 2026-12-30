@@ -4,7 +4,7 @@ var test = require('node:test');
 var assert = require('node:assert/strict');
 var JSDOM = require('jsdom').JSDOM;
 var load = require('./helpers/load_with_stubs');
-var component = require('../../src/pkjs/settings_io_component');
+var component = require('../legacy/settings_io_component');
 
 function fakeItem(type, config, initialValue) {
   var value = initialValue;
@@ -43,6 +43,10 @@ function createItems(options) {
   return {
     Endpoint: fakeItem('input', { messageKey: 'Endpoint' }, options.Endpoint || 'https://api.example/v1/responses'),
     ApiKey: fakeItem('input', { messageKey: 'ApiKey' }, options.ApiKey || 'sk-super-secret'),
+    AudioApiKey: fakeItem('input', { messageKey: 'AudioApiKey' }, 'audio-secret'),
+    ProviderHeadersJson: fakeItem('provider_headers', { messageKey: 'ProviderHeadersJson' }, 'provider-secret'),
+    AudioHeadersJson: fakeItem('provider_headers', { messageKey: 'AudioHeadersJson' }, 'voice-secret'),
+    ProvidersJson: fakeItem('providers_manager', { messageKey: 'ProvidersJson' }, 'provider-list-secret'),
     Model: fakeItem('model_selector', { messageKey: 'Model' }, 'gpt-4.1-mini'),
     ApiMode: fakeItem('select', {
       messageKey: 'ApiMode',
@@ -182,6 +186,10 @@ test('export builds the exact envelope, excludes secrets, and redacts MCP creden
   assert.equal(exported.app, 'llm_thing');
   assert.equal(exported.version, 1);
   assert.ok(!('ApiKey' in settings));
+  assert.ok(!('AudioApiKey' in settings));
+  assert.ok(!('ProviderHeadersJson' in settings));
+  assert.ok(!('AudioHeadersJson' in settings));
+  assert.ok(!('ProvidersJson' in settings));
   assert.ok(!('ConfigAction' in settings));
   assert.ok(!('MemoriesJson' in settings));
   assert.equal(settings.Endpoint, 'https://api.example/v1/responses');
@@ -364,6 +372,10 @@ test('imports an envelope, applies supported values, keeps secrets, and reports 
       TextColor: 123456,
       MaxOutputTokens: 512,
       ApiKey: 'imported-secret',
+      AudioApiKey: 'imported-audio-secret',
+      ProviderHeadersJson: 'imported-main-headers',
+      AudioHeadersJson: 'imported-audio-headers',
+      ProvidersJson: 'imported-providers',
       ConfigAction: 'delete_saved_chats',
       MemoriesJson: '[{"text":"imported memory"}]',
       UnknownSetting: 'ignored'
@@ -381,6 +393,10 @@ test('imports an envelope, applies supported values, keeps secrets, and reports 
   assert.equal(item.items.MaxOutputTokens.get(), 512);
   assert.equal(typeof item.items.MaxOutputTokens.get(), 'number');
   assert.equal(item.items.ApiKey.get(), 'sk-super-secret');
+  assert.equal(item.items.AudioApiKey.get(), 'audio-secret');
+  assert.equal(item.items.ProviderHeadersJson.get(), 'provider-secret');
+  assert.equal(item.items.AudioHeadersJson.get(), 'voice-secret');
+  assert.equal(item.items.ProvidersJson.get(), 'provider-list-secret');
   assert.equal(item.items.ConfigAction.get(), '');
   assert.equal(item.items.MemoriesJson.get(), '[{"text":"memory-secret"}]');
   assert.equal(

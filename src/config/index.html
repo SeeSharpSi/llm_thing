@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LLM Thing Settings</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app-error" role="alert" hidden></div>
+<p id="settings-loading" role="status">Loading saved settings from phone...</p>
+<form id="main-form" novalidate hidden>
+  <header class="masthead"><h1>LLM <span>Thing</span></h1></header>
+  <div id="settings-root"></div>
+  <div class="component-submit">
+    <p id="save-status" class="save-status" role="status" aria-live="polite"></p>
+    <button type="submit" id="save-settings">Save Settings</button>
+  </div>
+</form>
+<script src="app.js"></script>
+</body>
+</html>

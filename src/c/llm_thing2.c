@@ -5,6 +5,7 @@
 #include "llm_core.h"
 #include "llm_text_layout.h"
 #include "speaker_feedback.h"
+#include "voice_reply.h"
 
 #define DICTATION_BUFFER_SIZE 384
 #define RESPONSE_BUFFER_SIZE 8192
@@ -24,6 +25,9 @@
 #define PERSIST_KEY_PROMPT_BACKGROUND_COLOR 12
 #define PERSIST_KEY_BOLD_TEXT_COLOR 13
 #define PERSIST_KEY_SPEAKER_FEEDBACK_ENABLED 14
+#define PERSIST_KEY_AUDIO_MODE 15
+#define PERSIST_KEY_CUSTOM_TRANSCRIPTION 16
+#define PERSIST_KEY_PLAYBACK_VOLUME 17
 #define TEXT_COLOR_DEFAULT 0x000000
 #define BACKGROUND_COLOR_DEFAULT 0xFFFFFF
 #define PROMPT_BACKGROUND_COLOR_DEFAULT 0xAAAAAA
@@ -173,6 +177,38 @@ static AppTimer *s_quick_launch_dictation_timer;
 static AppTimer *s_text_layout_timer;
 #if defined(PBL_MICROPHONE)
 static DictationSession *s_dictation_session;
+static bool s_audio_mode;
+static bool s_custom_transcription;
+#if defined(MIC_CAPTURE_SAMPLE_RATE)
+static enum { AUDIO_IDLE, AUDIO_PENDING, AUDIO_STARTING, AUDIO_RECORDING } s_audio_state;
+static AppTimer *s_audio_timer;
+static void prv_stop_audio(void) {
+  if (s_audio_timer) app_timer_cancel(s_audio_timer);
+  s_audio_timer = NULL;
+  bool streaming = s_audio_state == AUDIO_RECORDING || s_audio_state == AUDIO_STARTING;
+  s_audio_state = AUDIO_IDLE;
+  if (streaming) mic_stream_to_phone_stop();
+}
+#endif
+#if defined(PBL_SPEAKER)
+static bool s_response_delivered;
+static uint32_t s_voice_pending;
+static uint32_t s_voice_reply_request_id;
+static bool s_voice_reply_seen;
+static bool s_confirm_playback;
+static AppTimer *s_voice_prompt_timer;
+static void prv_clear_voice_prompt(void) {
+  s_voice_pending = 0;
+  if (s_voice_prompt_timer) app_timer_cancel(s_voice_prompt_timer);
+  s_voice_prompt_timer = NULL;
+}
+static void prv_reset_voice_reply_state(void) {
+  prv_clear_voice_prompt();
+  voice_reply_stop();
+  s_voice_reply_request_id = 0;
+  s_voice_reply_seen = false;
+}
+#endif
 #endif
 
 static char s_response[RESPONSE_BUFFER_SIZE];
@@ -253,6 +289,9 @@ static bool s_show_input_context_size;
 static bool s_show_output_context_size;
 static bool s_preserve_chats;
 static bool s_speaker_feedback_enabled;
+#if defined(PBL_SPEAKER)
+static int s_playback_volume = LLM_PLAYBACK_VOLUME_DEFAULT;
+#endif
 #if defined(PBL_MICROPHONE)
 static bool s_chat_started;
 static bool s_chat_reset_pending = true;
@@ -438,6 +477,20 @@ static bool prv_apply_speaker_feedback_enabled(int enabled, bool should_persist)
   }
   return true;
 }
+
+#if defined(PBL_SPEAKER) && defined(PBL_MICROPHONE)
+static bool prv_apply_playback_volume(int volume, bool should_persist) {
+  int normalized = llm_normalize_playback_volume(volume);
+  if (s_playback_volume == normalized) {
+    return false;
+  }
+  s_playback_volume = normalized;
+  if (should_persist) {
+    persist_write_int(PERSIST_KEY_PLAYBACK_VOLUME, normalized);
+  }
+  return true;
+}
+#endif
 
 static bool prv_apply_scroll_lines(int lines, bool should_persist) {
   int normalized = prv_normalize_scroll_lines(lines);
@@ -1078,12 +1131,14 @@ static void prv_draw_home_screen(GContext *ctx, GRect bounds) {
   int16_t center_x;
   int16_t y;
   bool past_chats_available = false;
+  const char *prompt_label = "Dictate a prompt";
 
 #if defined(PBL_ROUND)
   margin = 18;
 #endif
 #if defined(PBL_MICROPHONE)
   past_chats_available = s_preserve_chats;
+  if (s_audio_mode || s_custom_transcription) prompt_label = "Record audio";
 #endif
 
   card_width = bounds.size.w - (margin * 2);
@@ -1107,7 +1162,7 @@ static void prv_draw_home_screen(GContext *ctx, GRect bounds) {
   prv_draw_home_button(ctx, "SELECT", GRect(center_x - (HOME_BUTTON_WIDTH / 2), y,
       HOME_BUTTON_WIDTH, HOME_BUTTON_HEIGHT));
   y += HOME_BUTTON_HEIGHT + 2;
-  prv_draw_home_centered_text(ctx, "Dictate a prompt", fonts_get_system_font(FONT_KEY_GOTHIC_18),
+  prv_draw_home_centered_text(ctx, prompt_label, fonts_get_system_font(FONT_KEY_GOTHIC_18),
       GRect(card.origin.x + 8, y, card.size.w - 16, 20));
   y += compact ? 26 : 40;
 
@@ -1982,6 +2037,10 @@ static void prv_show_home_screen(void) {
   s_request_active = false;
   s_retry_available = false;
   s_request_started_at = 0;
+#if defined(PBL_SPEAKER)
+  s_response_delivered = false;
+  prv_reset_voice_reply_state();
+#endif
 #endif
 #if defined(PBL_TOUCH)
   prv_stop_touch_momentum();
@@ -2098,6 +2157,10 @@ static void prv_send_retry_request(void) {
   }
 
   prv_approval_cancel_request();
+#if defined(PBL_SPEAKER)
+  s_response_delivered = false;
+  prv_reset_voice_reply_state();
+#endif
   s_request_id = next_request_id;
   prv_end_past_transfer();
   s_partial_response = false;
@@ -2118,7 +2181,14 @@ static bool prv_abort_active_request(void) {
   if (!s_request_active) {
     return false;
   }
+#if defined(MIC_CAPTURE_SAMPLE_RATE)
+  prv_stop_audio();
+#endif
   prv_approval_cancel_request();
+#if defined(PBL_SPEAKER)
+  s_response_delivered = false;
+  prv_reset_voice_reply_state();
+#endif
   old_request_id = s_request_id;
   prv_send_cancel_message(old_request_id);
   llm_response_transfer_finish(&s_response_transfer);
@@ -2139,7 +2209,7 @@ static void prv_cancel_active_request(void) {
   prv_set_status("Canceled");
 }
 
-static void prv_send_request(const char *text) {
+static void prv_send_request(const char *text, bool audio) {
   DictionaryIterator *iter;
   AppMessageResult result = app_message_outbox_begin(&iter);
   DictionaryResult write_result;
@@ -2161,7 +2231,8 @@ static void prv_send_request(const char *text) {
     }
   }
   if (write_result == DICT_OK) {
-    write_result = dict_write_cstring(iter, MESSAGE_KEY_RequestText, text);
+    write_result = audio ? dict_write_uint8(iter, MESSAGE_KEY_AudioStart, 1) :
+        dict_write_cstring(iter, MESSAGE_KEY_RequestText, text);
   }
   if (write_result != DICT_OK) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "request dictionary write failed result=%d", write_result);
@@ -2181,6 +2252,10 @@ static void prv_send_request(const char *text) {
   }
 
   prv_approval_cancel_request();
+#if defined(PBL_SPEAKER)
+  s_response_delivered = false;
+  prv_reset_voice_reply_state();
+#endif
   s_request_id = next_request_id;
   prv_end_past_transfer();
   s_partial_response = false;
@@ -2202,7 +2277,7 @@ static void prv_dictation_callback(DictationSession *session, DictationSessionSt
   switch (status) {
     case DictationSessionStatusSuccess:
       if (transcription && transcription[0] != '\0') {
-        prv_send_request(transcription);
+        prv_send_request(transcription, false);
       } else {
         prv_set_status("No speech");
         prv_preserve_chat_or_set_response("No speech detected.");
@@ -2247,6 +2322,53 @@ static bool prv_ensure_dictation_session(void) {
 }
 #endif
 
+#if defined(PBL_MICROPHONE) && defined(MIC_CAPTURE_SAMPLE_RATE)
+static void prv_audio_error(const char *message) {
+  prv_cancel_active_request();
+  prv_append_notice(message);
+}
+
+static void prv_audio_timeout(void *context) {
+  (void)context;
+  s_audio_timer = NULL;
+  prv_audio_error("Recording timed out. Audio discarded.");
+}
+
+static void prv_audio_started(void *context) {
+  (void)context;
+  if (s_audio_state != AUDIO_STARTING) return;
+  s_audio_state = AUDIO_RECORDING;
+  if (s_audio_timer) app_timer_cancel(s_audio_timer);
+  s_audio_timer = app_timer_register(30000, prv_audio_timeout, NULL);
+  if (!s_audio_timer) { prv_audio_error("Recording unavailable."); return; }
+  prv_set_progress("Listening");
+  prv_set_progress_detail("SELECT sends\nBACK discards");
+}
+
+static void prv_audio_stopped(MicStreamStopReason reason, void *context) {
+  (void)reason;
+  (void)context;
+  if (s_audio_state == AUDIO_IDLE) return;
+  prv_audio_error("Microphone interrupted. Check phone connection and Microphone permission.");
+}
+
+static void prv_submit_audio(void) {
+  DictionaryIterator *iter;
+  if (!mic_stream_to_phone_is_active()) { prv_audio_error("Microphone disconnected."); return; }
+  prv_stop_audio();
+  if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
+    prv_audio_error("Could not send recording.");
+    return;
+  }
+  dict_write_uint32(iter, MESSAGE_KEY_RequestId, s_request_id);
+  dict_write_uint8(iter, MESSAGE_KEY_AudioSubmit, 1);
+  dict_write_end(iter);
+  if (app_message_outbox_send() != APP_MSG_OK) { prv_audio_error("Could not send recording."); return; }
+  prv_set_progress("Sending audio");
+  prv_set_progress_detail("");
+}
+#endif
+
 static void prv_start_dictation(void) {
   if (s_launched_from_quick_launch) {
     s_quick_launch_dictation_started = true;
@@ -2257,6 +2379,24 @@ static void prv_start_dictation(void) {
   }
 
 #if defined(PBL_MICROPHONE)
+#if defined(PBL_SPEAKER)
+  s_response_delivered = false;
+  prv_reset_voice_reply_state();
+#endif
+  if (s_audio_mode || s_custom_transcription) {
+#if defined(MIC_CAPTURE_SAMPLE_RATE)
+    speaker_feedback_stop();
+    prv_send_request("[Voice message]", true);
+    if (!s_request_active) return;
+    s_audio_state = AUDIO_PENDING;
+    prv_set_progress("Opening mic");
+    s_audio_timer = app_timer_register(15000, prv_audio_timeout, NULL);
+    if (!s_audio_timer) prv_audio_error("Recording unavailable.");
+#else
+    prv_append_notice("Audio recording unsupported. Turn it off in settings for dictation.");
+#endif
+    return;
+  }
   APP_LOG(APP_LOG_LEVEL_DEBUG, "start dictation");
   if (!prv_ensure_dictation_session()) {
     return;
@@ -3109,10 +3249,79 @@ static bool prv_show_approval(uint32_t request_id, uint32_t approval_id,
   return true;
 }
 
+#if defined(PBL_SPEAKER) && defined(PBL_MICROPHONE)
+static void prv_voice_prompt_expired(void *context) {
+  (void)context;
+  s_voice_prompt_timer = NULL;
+  s_voice_pending = 0;
+  prv_show_response_view();
+}
+
+static bool prv_voice_reply_eligible(uint32_t request_id) {
+  if (request_id != s_request_id || !s_response_delivered || s_request_active ||
+      s_response_transfer.request_id != request_id ||
+      s_response_transfer.phase != LLM_RESPONSE_TRANSFER_TERMINAL) {
+    return false;
+  }
+  if (s_approval_state.phase == LLM_APPROVAL_PENDING || s_approval_decision_pending ||
+      (s_approval_window && window_stack_contains_window(s_approval_window))) {
+    return false;
+  }
+  if (s_voice_reply_seen && s_voice_reply_request_id == request_id) {
+    return false;
+  }
+  if (s_voice_pending) {
+    return false;
+  }
+  return true;
+}
+
+static bool prv_offer_voice_reply(uint32_t request_id, uint32_t size) {
+  if (!prv_voice_reply_eligible(request_id)) {
+    return false;
+  }
+  if (s_voice_reply_seen) {
+    prv_clear_voice_prompt();
+    voice_reply_stop();
+  }
+  s_voice_reply_request_id = request_id;
+  s_voice_reply_seen = true;
+  speaker_feedback_stop();
+  if (!size) {
+    return true;
+  }
+  if (s_confirm_playback) {
+    s_voice_pending = size;
+    s_voice_prompt_timer = app_timer_register(45000, prv_voice_prompt_expired, NULL);
+    if (!s_voice_prompt_timer) {
+      s_voice_pending = 0;
+      return true;
+    }
+    prv_progress_reset();
+    prv_set_progress("Play reply?");
+    prv_set_progress_detail("SELECT plays\nBACK skips");
+  } else {
+    voice_reply_start(request_id, size, (uint8_t)s_playback_volume);
+  }
+  return true;
+}
+#endif
+
 static void prv_select_click_handler(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
 #if defined(PBL_MICROPHONE)
+#if defined(PBL_SPEAKER)
+  if (s_voice_pending) {
+    prv_show_response_view();
+    if (!voice_reply_start(s_request_id, s_voice_pending, (uint8_t)s_playback_volume)) prv_append_notice("Speaker muted or unavailable.");
+    prv_clear_voice_prompt();
+    return;
+  }
+#endif
+#if defined(MIC_CAPTURE_SAMPLE_RATE)
+  if (s_audio_state == AUDIO_RECORDING) { prv_submit_audio(); return; }
+#endif
   if (s_request_active) {
     return;
   }
@@ -3129,6 +3338,13 @@ static void prv_select_click_handler(ClickRecognizerRef recognizer, void *contex
 static void prv_back_click_handler(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+#if defined(PBL_SPEAKER)
+  if (s_voice_pending || voice_reply_stop()) {
+    prv_clear_voice_prompt();
+    prv_show_response_view();
+    return;
+  }
+#endif
   if (s_past_transcript) {
     prv_cancel_past_transfer();
     s_chat_reset_pending = true;
@@ -3177,6 +3393,26 @@ static void prv_scroll_click_config_provider(void *context) {
 #endif
 }
 
+// Keep the rollback timer on the watch: the settings page may close or the
+// phone may disconnect before a second message arrives.
+static AppTimer *s_preview_timer;
+static struct {
+  int font;
+  uint32_t text, background, prompt, bold;
+} s_before_preview;
+
+static void prv_end_preview(void *context) {
+  (void)context;
+  s_preview_timer = NULL;
+  WatchSettingsDirty dirty = {0};
+  dirty.font_size = prv_apply_font_size(s_before_preview.font, false);
+  dirty.text_color = prv_apply_text_color(s_before_preview.text, false);
+  dirty.background_color = prv_apply_background_color(s_before_preview.background, false);
+  dirty.prompt_background_color = prv_apply_prompt_background_color(s_before_preview.prompt, false);
+  dirty.bold_text_color = prv_apply_bold_text_color(s_before_preview.bold, false);
+  prv_apply_settings_visuals(&dirty);
+}
+
 static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) {
   Tuple *request_id_t = dict_find(iter, MESSAGE_KEY_RequestId);
   WatchSettingsDirty dirty = {0};
@@ -3189,6 +3425,65 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
     APP_LOG(APP_LOG_LEVEL_DEBUG, "stale request payload id=%lu current=%lu; filtering response lifecycle", (unsigned long)message_request_id, (unsigned long)s_request_id);
   }
 
+#if defined(PBL_MICROPHONE)
+  Tuple *audio_mode = dict_find(iter, MESSAGE_KEY_AudioMode);
+  if (audio_mode) {
+    bool enabled = prv_int_from_tuple(audio_mode, 0) != 0;
+    if (s_audio_mode != enabled) {
+      s_audio_mode = enabled;
+      persist_write_int(PERSIST_KEY_AUDIO_MODE, enabled);
+      if (s_home_screen_visible && s_text_layer) layer_mark_dirty(s_text_layer);
+    }
+  }
+  Tuple *custom_transcription = dict_find(iter, MESSAGE_KEY_CustomTranscription);
+  if (custom_transcription) {
+    bool enabled = prv_int_from_tuple(custom_transcription, 0) != 0;
+    if (s_custom_transcription != enabled) {
+      s_custom_transcription = enabled;
+      persist_write_int(PERSIST_KEY_CUSTOM_TRANSCRIPTION, enabled);
+      if (s_home_screen_visible && s_text_layer) layer_mark_dirty(s_text_layer);
+    }
+  }
+#if defined(MIC_CAPTURE_SAMPLE_RATE)
+  if (response_lifecycle_active && s_audio_state == AUDIO_PENDING && dict_find(iter, MESSAGE_KEY_AudioReady)) {
+    s_audio_state = AUDIO_STARTING;
+    if (mic_stream_to_phone_start((MicStreamHandlers){
+          .started = prv_audio_started, .stopped = prv_audio_stopped
+        }, NULL) != MicStreamStartOk) {
+      prv_audio_error("Could not open microphone. Check permissions and firmware.");
+    }
+    return;
+  }
+#endif
+#if defined(PBL_SPEAKER)
+  bool standalone_audio_reply = false;
+  Tuple *confirm = dict_find(iter, MESSAGE_KEY_ConfirmPlayback);
+  Tuple *playback_volume = dict_find(iter, MESSAGE_KEY_PlaybackVolume);
+  Tuple *offset = dict_find(iter, MESSAGE_KEY_AudioOffset);
+  Tuple *standalone_reply = dict_find(iter, MESSAGE_KEY_AudioReply);
+  if (standalone_reply && !dict_find(iter, MESSAGE_KEY_ResponseDone) && request_id_t &&
+      message_request_id == s_request_id && prv_voice_reply_eligible(message_request_id)) {
+    standalone_audio_reply = true;
+  }
+  if (confirm && (!request_id_t || response_lifecycle_active || standalone_audio_reply)) {
+    s_confirm_playback = prv_int_from_tuple(confirm, 1) != 0;
+  }
+  if (playback_volume && (!request_id_t || response_lifecycle_active || standalone_audio_reply)) {
+    prv_apply_playback_volume(prv_int_from_tuple(playback_volume, s_playback_volume), true);
+  }
+  if (offset && request_id_t && message_request_id == s_request_id) {
+    voice_reply_receive(message_request_id, prv_uint32_from_tuple(offset, UINT32_MAX),
+                        dict_find(iter, MESSAGE_KEY_AudioBytes));
+    return;
+  }
+  if (standalone_reply && !dict_find(iter, MESSAGE_KEY_ResponseDone)) {
+    if (standalone_audio_reply) {
+      prv_offer_voice_reply(message_request_id, prv_uint32_from_tuple(standalone_reply, 0));
+    }
+    return;
+  }
+#endif
+#endif
   Tuple *settings_error = dict_find(iter, MESSAGE_KEY_SettingsError);
   if (settings_error && settings_error->type == TUPLE_CSTRING) {
 #if defined(PBL_MICROPHONE)
@@ -3199,15 +3494,37 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
     return;
   }
   Tuple *font_size_t = dict_find(iter, MESSAGE_KEY_FontSize);
+  Tuple *preview_t = dict_find(iter, MESSAGE_KEY_SettingsPreview);
+  bool preview = preview_t && prv_int_from_tuple(preview_t, 0) == 1;
+  if (s_preview_timer && (preview_t || (!request_id_t && font_size_t))) {
+    // Restore before applying a real save, even when it matches the preview.
+    app_timer_cancel(s_preview_timer);
+    prv_end_preview(NULL);
+  }
+  if (preview_t && !preview) { return; }
+  if (preview) {
+    s_before_preview.font = s_font_size;
+    s_before_preview.text = s_text_color_hex;
+    s_before_preview.background = s_background_color_hex;
+    s_before_preview.prompt = s_prompt_background_color_hex;
+    s_before_preview.bold = s_bold_text_color_hex;
+    s_preview_timer = app_timer_register(15000, prv_end_preview, NULL);
+    if (!s_preview_timer) { return; }
+  }
   if (font_size_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "font size update");
-    dirty.font_size = prv_apply_font_size(prv_int_from_tuple(font_size_t, s_font_size), true);
+    dirty.font_size = prv_apply_font_size(prv_int_from_tuple(font_size_t, s_font_size), !preview);
   }
 
   Tuple *buzz_strength_t = dict_find(iter, MESSAGE_KEY_BuzzStrength);
   if (buzz_strength_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "buzz strength update");
-    prv_apply_buzz_strength(prv_int_from_tuple(buzz_strength_t, s_buzz_strength), true);
+    int previous = s_buzz_strength;
+    prv_apply_buzz_strength(prv_int_from_tuple(buzz_strength_t, previous), !preview);
+    if (preview) {
+      prv_buzz_response_done();
+      prv_apply_buzz_strength(previous, false);
+    }
   }
 
   Tuple *speaker_feedback_enabled_t = dict_find(iter, MESSAGE_KEY_SpeakerFeedbackEnabled);
@@ -3263,25 +3580,25 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
   Tuple *text_color_t = dict_find(iter, MESSAGE_KEY_TextColor);
   if (text_color_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "text color update");
-    dirty.text_color = prv_apply_text_color(prv_uint32_from_tuple(text_color_t, TEXT_COLOR_DEFAULT), true);
+    dirty.text_color = prv_apply_text_color(prv_uint32_from_tuple(text_color_t, TEXT_COLOR_DEFAULT), !preview);
   }
 
   Tuple *background_color_t = dict_find(iter, MESSAGE_KEY_BackgroundColor);
   if (background_color_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "background color update");
-    dirty.background_color = prv_apply_background_color(prv_uint32_from_tuple(background_color_t, BACKGROUND_COLOR_DEFAULT), true);
+    dirty.background_color = prv_apply_background_color(prv_uint32_from_tuple(background_color_t, BACKGROUND_COLOR_DEFAULT), !preview);
   }
 
   Tuple *prompt_background_color_t = dict_find(iter, MESSAGE_KEY_PromptBackgroundColor);
   if (prompt_background_color_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "prompt background color update");
-    dirty.prompt_background_color = prv_apply_prompt_background_color(prv_uint32_from_tuple(prompt_background_color_t, PROMPT_BACKGROUND_COLOR_DEFAULT), true);
+    dirty.prompt_background_color = prv_apply_prompt_background_color(prv_uint32_from_tuple(prompt_background_color_t, PROMPT_BACKGROUND_COLOR_DEFAULT), !preview);
   }
 
   Tuple *bold_text_color_t = dict_find(iter, MESSAGE_KEY_BoldTextColor);
   if (bold_text_color_t) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "bold text color update");
-    dirty.bold_text_color = prv_apply_bold_text_color(prv_uint32_from_tuple(bold_text_color_t, BOLD_TEXT_COLOR_DEFAULT), true);
+    dirty.bold_text_color = prv_apply_bold_text_color(prv_uint32_from_tuple(bold_text_color_t, BOLD_TEXT_COLOR_DEFAULT), !preview);
   }
 
   if (dirty.quick_launch) {
@@ -3552,6 +3869,9 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
 
     Tuple *error_t = dict_find(iter, MESSAGE_KEY_ResponseError);
     if (error_t && llm_response_transfer_finish(&s_response_transfer)) {
+#if defined(PBL_MICROPHONE) && defined(MIC_CAPTURE_SAMPLE_RATE)
+      prv_stop_audio();
+#endif
       prv_approval_end_request();
   #if defined(PBL_MICROPHONE)
       Tuple *retry_available_t = dict_find(iter, MESSAGE_KEY_RetryAvailable);
@@ -3561,6 +3881,9 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
       s_request_active = false;
       s_retry_available = retry_available;
       s_request_started_at = 0;
+#if defined(PBL_SPEAKER)
+      s_response_delivered = false;
+#endif
       prv_set_status("Error");
       speaker_feedback_stop();
       prv_show_response_view();
@@ -3594,6 +3917,15 @@ static void prv_inbox_received_handler(DictionaryIterator *iter, void *context) 
       }
       if (s_diagnostics) { APP_LOG(APP_LOG_LEVEL_INFO, "response measurements=%lu", (unsigned long)s_measure_count); }
       prv_buzz_response_done();
+#if defined(PBL_SPEAKER) && defined(PBL_MICROPHONE)
+      s_response_delivered = true;
+      Tuple *reply = dict_find(iter, MESSAGE_KEY_AudioReply);
+      if (reply) {
+        uint32_t size = prv_uint32_from_tuple(reply, 0);
+        prv_offer_voice_reply(s_request_id, size);
+        return;
+      }
+#endif
       speaker_feedback_play_response_done();
     }
   }
@@ -3676,7 +4008,9 @@ static void prv_outbox_failed_handler(DictionaryIterator *iter, AppMessageResult
   }
 #endif
 #if defined(PBL_MICROPHONE)
+  if (iter && dict_find(iter, MESSAGE_KEY_AudioOffset)) return;
   if (iter && (dict_find(iter, MESSAGE_KEY_RequestText) ||
+      dict_find(iter, MESSAGE_KEY_AudioStart) || dict_find(iter, MESSAGE_KEY_AudioSubmit) ||
       dict_find(iter, MESSAGE_KEY_RequestRetry))) {
     if (prv_abort_active_request()) {
       prv_rewind_request(true);
@@ -3796,6 +4130,13 @@ static void prv_window_load(Window *window) {
 }
 
 static void prv_window_unload(Window *window) {
+#if defined(PBL_SPEAKER)
+  prv_clear_voice_prompt();
+  voice_reply_stop();
+#endif
+#if defined(PBL_MICROPHONE) && defined(MIC_CAPTURE_SAMPLE_RATE)
+  prv_stop_audio();
+#endif
 #if defined(PBL_MICROPHONE)
   prv_end_past_transfer();
 #endif
@@ -3856,9 +4197,18 @@ static void prv_init(void) {
   s_speaker_feedback_enabled = persist_exists(PERSIST_KEY_SPEAKER_FEEDBACK_ENABLED) ?
       persist_read_int(PERSIST_KEY_SPEAKER_FEEDBACK_ENABLED) != 0 : false;
   speaker_feedback_set_enabled(s_speaker_feedback_enabled);
+#if defined(PBL_SPEAKER)
+  if (persist_exists(PERSIST_KEY_PLAYBACK_VOLUME)) {
+    s_playback_volume = llm_normalize_playback_volume(persist_read_int(PERSIST_KEY_PLAYBACK_VOLUME));
+  }
+#endif
   if (persist_exists(PERSIST_KEY_SCROLL_LINES)) {
     s_scroll_lines = prv_normalize_scroll_lines(persist_read_int(PERSIST_KEY_SCROLL_LINES));
   }
+#if defined(PBL_MICROPHONE)
+  s_audio_mode = persist_read_int(PERSIST_KEY_AUDIO_MODE) == 1;
+  s_custom_transcription = persist_read_int(PERSIST_KEY_CUSTOM_TRANSCRIPTION) == 1;
+#endif
   if (persist_exists(PERSIST_KEY_START_DICTATION_QUICK_LAUNCH)) {
     s_start_dictation_quick_launch = persist_read_int(PERSIST_KEY_START_DICTATION_QUICK_LAUNCH) != 0;
   }
@@ -3915,6 +4265,10 @@ static void prv_init(void) {
 }
 
 static void prv_deinit(void) {
+  if (s_preview_timer) {
+    app_timer_cancel(s_preview_timer);
+    s_preview_timer = NULL;
+  }
   prv_approval_end_request();
   prv_approval_clear_timers();
   if (s_approval_window) {

@@ -6,6 +6,7 @@ var webFetch = require('./web_fetch');
 var toolPagination = require('./tool_pagination');
 var pluginSources = require('./plugin_sources');
 var pluginActions = require('./plugin_actions');
+var toolValidation = require('./tool_validation');
 
 var MCP_PROTOCOL_VERSION = '2025-06-18';
 var MCP_CLIENT_NAME = 'llm_thing';
@@ -67,10 +68,6 @@ var TIMELINE_RESULT_WARNING_MAX_CHARS = 256;
 var TOOL_READ_CONCURRENCY = 2;
 var TOOL_EXECUTION_SERIAL = 'serial';
 var TOOL_EXECUTION_INDEPENDENT_READ = 'independent_read';
-var TOOL_VALIDATION_MAX_DEPTH = 64;
-var TOOL_VALIDATION_MAX_OBJECT_PROPERTIES = 256;
-var TOOL_VALIDATION_MAX_WORK = 2048;
-var TOOL_VALIDATION_MAX_SIGNATURE_CHARS = 65536;
 
 var s_mcp_request_id = 1;
 var s_tool_execution_id = 1;
@@ -3594,7 +3591,7 @@ function callSleepBuiltin(args, requestId, callback) {
   }, milliseconds);
 }
 
-function addBuiltinTool(tools, toolMap, definition) {
+function addBuiltinTool(tools, toolMap, definition, options) {
   var baseName = definition.name;
   var exposedName = baseName;
   var suffix = 2;
@@ -3619,6 +3616,7 @@ while (hasOwn(toolMap, exposedName)) {
     parameters: definition.parameters,
     validate: typeof definition.validate === 'function' ? definition.validate : null,
     logArguments: definition.logArguments !== false,
+    readOnly: definition.readOnly === true || !!(options && options.readOnly === true),
     call: definition.call
   };
   common.logDebug('builtin tool exposed=' + exposedName);
@@ -3724,22 +3722,22 @@ function addBuiltinTools(settings, tools, toolMap) {
     addBuiltinTool(tools, toolMap, {
       name: 'pebble_timeline_create_reminder',
       label: 'Timeline',
-      description: 'Create a new Pebble timeline pin with a scheduled reminder notification attached to the pin. Use for reminder and "remind me" requests; use pebble_timeline_create_pin for events without a reminder. Each call generates a new id; do not supply an id. For an existing pin, use pebble_timeline_list_pins then pebble_timeline_edit_pin. Set reminderTime for an exact notification time, remindMinutesBefore for a relative time (0 means at pin time), or omit both to use time. This does not create an OS/system alarm. Result includes id; editable indicates whether future edits are available. Local acceptance does not confirm watch delivery.',
+      description: 'Create a timeline pin with a scheduled reminder notification attached to the pin. Use for reminders; use pebble_timeline_create_pin for events without a reminder. Each call generates a new id; never supply an id. Edit via pebble_timeline_list_pins then pebble_timeline_edit_pin. Set reminderTime or remindMinutesBefore (0 at pin time); omit both to use time. Does not create an OS/system alarm. Local acceptance does not confirm watch delivery.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          title: { type: 'string', description: 'Reminder/pin title shown on the watch.' },
-          time: { type: 'string', description: 'Pin time as ISO date-time with timezone, parseable date-time, or Unix seconds. Also the reminder notification time when neither reminder mode is supplied.' },
-          reminderTime: { type: 'string', description: 'Optional exact scheduled reminder notification time; omitted means time. Do not combine with remindMinutesBefore.' },
-          remindMinutesBefore: { type: 'integer', minimum: 0, maximum: 43200, description: 'Optional minutes before time for the scheduled reminder notification. Use instead of reminderTime for relative timing; 0 means at time.' },
-          durationMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: 'Optional event duration in minutes.' },
-          body: { type: 'string', maxLength: 512, description: 'Optional detail text for the timeline pin.' },
-          locationName: { type: 'string', description: 'Optional location shown on the reminder.' },
-          pinIcon: { type: 'string', description: 'Optional Pebble icon name or URI for the pin. Default NOTIFICATION_REMINDER. Example: NOTIFICATION_REMINDER, ALARM_CLOCK, TIMELINE_CALENDAR.' },
-          reminderIcon: { type: 'string', description: 'Optional Pebble icon name or URI for the reminder. Default NOTIFICATION_REMINDER.' },
-          createNotificationTitle: { type: 'string', description: 'Optional create notification title for the legacy HTTP Timeline API only; ignored on local pins. This is not the scheduled reminder.' },
-          createNotificationBody: { type: 'string', maxLength: 512, description: 'Optional create notification body for the legacy HTTP Timeline API only; ignored on local pins.' }
+          title: { type: 'string', description: 'Reminder title.' },
+          time: { type: 'string', description: 'ISO date-time, parseable date-time, or Unix seconds; default reminder time.' },
+          reminderTime: { type: 'string', description: 'Exact reminder time; defaults to time. Do not combine with remindMinutesBefore.' },
+          remindMinutesBefore: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes before time (0 at pin time). Do not combine with reminderTime.' },
+          durationMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: 'Duration in minutes.' },
+          body: { type: 'string', maxLength: 512, description: 'Detail text.' },
+          locationName: { type: 'string', description: 'Reminder location.' },
+          pinIcon: { type: 'string', description: 'Icon name or URI; default NOTIFICATION_REMINDER. Examples: ALARM_CLOCK, TIMELINE_CALENDAR.' },
+          reminderIcon: { type: 'string', description: 'Icon name or URI; default NOTIFICATION_REMINDER.' },
+          createNotificationTitle: { type: 'string', description: 'For legacy HTTP Timeline API only; ignored on local pins; not the scheduled reminder.' },
+          createNotificationBody: { type: 'string', maxLength: 512, description: 'For legacy HTTP Timeline API only; ignored on local pins.' }
         },
         required: ['title', 'time']
       },
@@ -3748,23 +3746,23 @@ function addBuiltinTools(settings, tools, toolMap) {
     addBuiltinTool(tools, toolMap, {
       name: 'pebble_timeline_create_pin',
       label: 'Timeline',
-      description: 'Create a new Pebble timeline pin for calendar events, schedule items, or other non-reminder entries. Use pebble_timeline_create_reminder when user asks for a scheduled reminder alert. Each call generates a new id; do not supply an id. To change an existing pin, first find it with pebble_timeline_list_pins, then call pebble_timeline_edit_pin with its id. Use reminderTime or remindMinutesBefore only for an alert attached to this pin. Result includes id; editable indicates whether future edits are available. Local acceptance does not confirm watch delivery.',
+      description: 'Create a timeline pin for calendar events, schedule items, or other non-reminder entries. Use pebble_timeline_create_reminder for scheduled reminders. Each call generates a new id; never supply an id. Edit via pebble_timeline_list_pins then pebble_timeline_edit_pin. reminderTime or remindMinutesBefore attaches one alert. Local acceptance does not confirm watch delivery.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          time: { type: 'string', description: 'Pin event start time as ISO date-time with timezone, parseable date-time, or Unix seconds.' },
-          durationMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: 'Optional event duration in minutes.' },
-          pinType: { type: 'string', enum: ['generic', 'calendar', 'sports', 'weather'], description: 'Kind of timeline pin. Default generic.' },
-          title: { type: 'string', description: 'Pin title shown on the watch.' },
-          subtitle: { type: 'string', description: 'Optional subtitle.' },
-          body: { type: 'string', maxLength: 512, description: 'Optional pin body text.' },
-          locationName: { type: 'string', description: 'Optional location. Required for weatherPin and useful for reminders/calendar pins.' },
-          icon: { type: 'string', description: 'Optional Pebble icon name or URI. Default NOTIFICATION_REMINDER except calendar pins. Example: NOTIFICATION_REMINDER, NOTIFICATION_FLAG, ALARM_CLOCK, TIMELINE_CALENDAR.' },
-          reminderTime: { type: 'string', description: 'Optional single scheduled reminder time. Creates reminders[0]. Do not combine with remindMinutesBefore.' },
-          remindMinutesBefore: { type: 'integer', minimum: 0, maximum: 43200, description: 'Optional minutes before pin time for a single scheduled reminder; 0 means at pin time.' },
-          reminderTitle: { type: 'string', description: 'Optional title for the single scheduled reminder. Defaults to title.' },
-          reminderIcon: { type: 'string', description: 'Optional icon for scheduled reminder. Default NOTIFICATION_REMINDER.' }
+          time: { type: 'string', description: 'ISO date-time, parseable date-time, or Unix seconds.' },
+          durationMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: 'Duration in minutes.' },
+          pinType: { type: 'string', enum: ['generic', 'calendar', 'sports', 'weather'], description: 'Pin kind. Default generic.' },
+          title: { type: 'string', description: 'Pin title.' },
+          subtitle: { type: 'string', description: 'Optional.' },
+          body: { type: 'string', maxLength: 512, description: 'Optional body text.' },
+          locationName: { type: 'string', description: 'Optional. Required for weather pins.' },
+          icon: { type: 'string', description: 'Icon name or URI; default NOTIFICATION_REMINDER except calendar pins. Examples: ALARM_CLOCK, TIMELINE_CALENDAR.' },
+          reminderTime: { type: 'string', description: 'Single reminder time (reminders[0]). Do not combine with remindMinutesBefore.' },
+          remindMinutesBefore: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes before time for one reminder; 0 at pin time.' },
+          reminderTitle: { type: 'string', description: 'Defaults to title.' },
+          reminderIcon: { type: 'string', description: 'Icon name or URI; default NOTIFICATION_REMINDER.' }
         },
         required: ['title', 'time']
       },
@@ -3773,7 +3771,7 @@ function addBuiltinTools(settings, tools, toolMap) {
     addBuiltinTool(tools, toolMap, {
       name: 'pebble_timeline_delete_pin',
       label: 'Timeline',
-      description: 'Delete one of this app\'s Pebble timeline pins by id.',
+      description: 'Delete an app-created Pebble timeline pin by id.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -3787,12 +3785,12 @@ function addBuiltinTools(settings, tools, toolMap) {
     addBuiltinTool(tools, toolMap, {
       name: 'pebble_timeline_list_pins',
       label: 'Timeline',
-      description: 'List Pebble timeline pins created by this app that can be edited. Pages include id, kind, title, time, and titleTruncated/timeTruncated flags. When hasMore is true, pass nextCursor for next page. Use a listed id with pebble_timeline_edit_pin to change a pin. No network request.',
+      description: 'List editable app-created pins (id, kind, title, time, titleTruncated/timeTruncated). If hasMore, pass nextCursor. Edit with pebble_timeline_edit_pin. No network request.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          limit: { type: 'integer', minimum: 1, maximum: 64, description: 'Optional page size. Defaults to 5.' },
+          limit: { type: 'integer', minimum: 1, maximum: 64, description: 'Page size; defaults to 5.' },
           cursor: { type: 'string', maxLength: 512, description: 'Opaque cursor from previous page.' }
         }
       },
@@ -3801,28 +3799,28 @@ function addBuiltinTools(settings, tools, toolMap) {
     addBuiltinTool(tools, toolMap, {
       name: 'pebble_timeline_edit_pin',
       label: 'Timeline',
-      description: 'Edit an existing pin created by this app. First find its id with pebble_timeline_list_pins. Only supplied fields change; all other stored fields are preserved. Empty string clears supported optional text fields, such as subtitle and body; locationName is required for weather pins. Empty string cannot clear integer or enum fields; use clearReminder:true to remove all scheduled alerts. Use either reminderTime or remindMinutesBefore (0 means at pin time); supplying one replaces the other. Do not combine either mode with clearReminder:true. clearReminder:false does not restore a removed alert; supply a reminder mode to add one again. Local acceptance does not confirm watch delivery.',
+      description: 'Edit an app-created pin via pebble_timeline_list_pins. Only supplied fields change. Empty string clears optional text fields (subtitle, body); locationName is required for weather pins. Empty string cannot clear integer or enum fields; use clearReminder:true to remove all alerts. reminderTime or remindMinutesBefore (0 at pin time) replaces the other; do not combine with clearReminder:true. clearReminder:false does not restore; supply a reminder mode. Local acceptance does not confirm watch delivery.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          id: { type: 'string', maxLength: 64, description: 'Pin id to edit. Must be an existing LLM-created pin. Use pebble_timeline_list_pins to find ids.' },
-          title: { type: 'string', description: 'Pin title shown on the watch.' },
-          time: { type: 'string', description: 'Pin event start time as ISO date-time with timezone, parseable date-time, or Unix seconds.' },
-          durationMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: 'Optional event duration in minutes. Empty string is invalid; this field has no clear value.' },
-          pinType: { type: 'string', enum: ['generic', 'calendar', 'sports', 'weather'], description: 'Kind of timeline pin. Empty string is not a valid enum value.' },
-          subtitle: { type: 'string', description: 'Optional subtitle. Empty string clears.' },
-          body: { type: 'string', maxLength: 512, description: 'Optional pin body text. Empty string clears.' },
-          locationName: { type: 'string', description: 'Optional location. Empty string clears unless required for a weather pin.' },
-          icon: { type: 'string', description: 'Optional Pebble icon name or URI. Empty string resets to default icon.' },
-          pinIcon: { type: 'string', description: 'Optional Pebble icon name or URI for the pin. Empty string resets to default icon.' },
-          reminderTime: { type: 'string', description: 'Optional exact reminder alert time. Supplying this replaces any stored remindMinutesBefore mode. Empty string does not remove the alert; use clearReminder:true.' },
-          remindMinutesBefore: { type: 'integer', minimum: 0, maximum: 43200, description: 'Optional minutes before time to show reminder, including 0 for pin time. Supplying this replaces any stored reminderTime mode. Cannot be cleared with an empty string; use clearReminder:true.' },
-          clearReminder: { type: 'boolean', description: 'Set true to remove every scheduled reminder. Do not combine true with reminderTime or remindMinutesBefore. False alone does not restore a previously removed reminder.' },
-          reminderTitle: { type: 'string', description: 'Optional title for the scheduled reminder. Empty string resets it to the pin title.' },
-          reminderIcon: { type: 'string', description: 'Optional icon for the scheduled reminder. Empty string resets to default icon.' },
-          createNotificationTitle: { type: 'string', description: 'Optional create notification title for the legacy HTTP Timeline API only; ignored on local pins. Empty string uses the fallback title "Timeline update" if notification remains.' },
-          createNotificationBody: { type: 'string', maxLength: 512, description: 'Optional create notification body for the legacy HTTP Timeline API only; ignored on local pins. Empty string clears body.' }
+          id: { type: 'string', maxLength: 64, description: 'Pin id from pebble_timeline_list_pins.' },
+          title: { type: 'string', description: 'Pin title.' },
+          time: { type: 'string', description: 'ISO date-time, parseable date-time, or Unix seconds.' },
+          durationMinutes: { type: 'integer', minimum: 0, maximum: 1440, description: 'Duration; empty string invalid (no clear value).' },
+          pinType: { type: 'string', enum: ['generic', 'calendar', 'sports', 'weather'], description: 'Pin kind; empty string is not a valid enum value.' },
+          subtitle: { type: 'string', description: 'Empty string clears.' },
+          body: { type: 'string', maxLength: 512, description: 'Empty string clears.' },
+          locationName: { type: 'string', description: 'Empty string clears; required for weather pins.' },
+          icon: { type: 'string', description: 'Icon name or URI; empty string resets default.' },
+          pinIcon: { type: 'string', description: 'Alias for icon; empty string resets default.' },
+          reminderTime: { type: 'string', description: 'Exact alert time; replaces remindMinutesBefore. Empty string does not remove alert; use clearReminder:true.' },
+          remindMinutesBefore: { type: 'integer', minimum: 0, maximum: 43200, description: 'Minutes before time (0 at pin time); replaces reminderTime. Empty string cannot clear; use clearReminder:true.' },
+          clearReminder: { type: 'boolean', description: 'True removes all reminders; do not combine with reminderTime or remindMinutesBefore. False does not restore.' },
+          reminderTitle: { type: 'string', description: 'Empty string resets to pin title.' },
+          reminderIcon: { type: 'string', description: 'Icon name or URI; empty string resets default.' },
+          createNotificationTitle: { type: 'string', description: 'For legacy HTTP Timeline API only; ignored on local pins. Empty string uses fallback title "Timeline update" if notification remains.' },
+          createNotificationBody: { type: 'string', maxLength: 512, description: 'For legacy HTTP Timeline API only; ignored on local pins. Empty string clears.' }
         },
         required: ['id']
       },
@@ -3865,7 +3863,7 @@ function discoverPhoneTools(settings, requestId, callback) {
 
     addBuiltinTools(settings, tools, toolMap);
     pluginSources.getTools(settings).forEach(function(definition) {
-      addBuiltinTool(tools, toolMap, definition);
+      addBuiltinTool(tools, toolMap, definition, { readOnly: true });
     });
     pluginActions.getTools(settings).forEach(function(definition) {
       addBuiltinTool(tools, toolMap, definition);
@@ -4051,379 +4049,6 @@ function parseToolArgsValue(value) {
   return { args: value };
 }
 
-function valueMatchesType(value, type) {
-  if (type === 'string') {
-    return typeof value === 'string';
-  }
-  if (type === 'integer') {
-    return typeof value === 'number' && isFinite(value) && Math.floor(value) === value;
-  }
-  if (type === 'number') {
-    return typeof value === 'number' && isFinite(value);
-  }
-  if (type === 'boolean') {
-    return typeof value === 'boolean';
-  }
-  if (type === 'object') {
-    return isObjectValue(value);
-  }
-  if (type === 'array') {
-    return isArrayValue(value);
-  }
-  if (type === 'null') {
-    return value === null;
-  }
-  return true;
-}
-
-function argValuesEqual(a, b) {
-  if (typeof a !== typeof b) {
-    return false;
-  }
-  if (a === null || b === null || typeof a === 'object') {
-    return a === b;
-  }
-  return a === b;
-}
-
-function articleFor(type) {
-  if (type === 'integer' || type === 'object' || type === 'array') {
-    return 'an';
-  }
-  return 'a';
-}
-
-function joinToolArgPath(parent, child) {
-  return parent ? parent + '.' + child : child;
-}
-
-function consumeToolValidationWork(state, amount, key) {
-  state.work += amount;
-  if (state.work > TOOL_VALIDATION_MAX_WORK) {
-    return (key || 'Tool arguments') + ' exceeds validation work limit ' + TOOL_VALIDATION_MAX_WORK;
-  }
-  return '';
-}
-
-function consumeToolSignatureChars(state, amount, key) {
-  state.signatureChars += amount;
-  if (state.signatureChars > TOOL_VALIDATION_MAX_SIGNATURE_CHARS) {
-    return (key || 'Tool arguments') + ' exceeds validation signature limit ' + TOOL_VALIDATION_MAX_SIGNATURE_CHARS;
-  }
-  return '';
-}
-
-function toolArgValueSignature(value, state, key, depth) {
-  var type = typeof value;
-  var token;
-  var parts;
-  var keys;
-  var childKey;
-  var childPath;
-  var child;
-  var item;
-  var count = 0;
-  var sortWork;
-  var i;
-  var error;
-
-  if (depth > TOOL_VALIDATION_MAX_DEPTH) {
-    return { error: (key || 'Tool arguments') + ' exceeds maximum validation depth ' + TOOL_VALIDATION_MAX_DEPTH };
-  }
-  error = consumeToolValidationWork(state, 1, key);
-  if (error) {
-    return { error: error };
-  }
-
-  if (value === null) {
-    token = 'null';
-    error = consumeToolSignatureChars(state, token.length, key);
-    return error ? { error: error } : { value: token };
-  }
-  if (type === 'string' || type === 'number' || type === 'boolean') {
-    if (type === 'string' && value.length > TOOL_VALIDATION_MAX_SIGNATURE_CHARS - state.signatureChars) {
-      return { error: (key || 'Tool arguments') + ' exceeds validation signature limit ' + TOOL_VALIDATION_MAX_SIGNATURE_CHARS };
-    }
-    try {
-      token = JSON.stringify(value);
-    } catch (e) {
-      token = undefined;
-    }
-    if (token === undefined) {
-      token = type + ':' + String(value);
-    }
-    error = consumeToolSignatureChars(state, token.length, key);
-    return error ? { error: error } : { value: token };
-  }
-  if (isArrayValue(value)) {
-    parts = [];
-    for (i = 0; i < value.length; i += 1) {
-      item = toolArgValueSignature(value[i], state, key + '[' + i + ']', depth + 1);
-      if (item.error) {
-        return item;
-      }
-      parts.push(item.value);
-    }
-    error = consumeToolSignatureChars(state, parts.length + 1, key);
-    return error ? { error: error } : { value: '[' + parts.join(',') + ']' };
-  }
-  if (isObjectValue(value)) {
-    parts = [];
-    keys = [];
-    for (childKey in value) {
-      if (!hasOwn(value, childKey)) {
-        continue;
-      }
-      count += 1;
-      if (count > TOOL_VALIDATION_MAX_OBJECT_PROPERTIES) {
-        return { error: (key || 'Tool arguments') + ' exceeds validation property limit ' + TOOL_VALIDATION_MAX_OBJECT_PROPERTIES };
-      }
-      keys.push(childKey);
-    }
-    sortWork = count > 1 ? count * Math.ceil(Math.log(count) / Math.LN2) : count;
-    error = consumeToolValidationWork(state, sortWork, key);
-    if (error) {
-      return { error: error };
-    }
-    keys.sort();
-    for (i = 0; i < keys.length; i += 1) {
-      childKey = keys[i];
-      childPath = joinToolArgPath(key, childKey);
-      if (childKey.length > TOOL_VALIDATION_MAX_SIGNATURE_CHARS - state.signatureChars) {
-        return { error: childPath + ' exceeds validation signature limit ' + TOOL_VALIDATION_MAX_SIGNATURE_CHARS };
-      }
-      try {
-        token = JSON.stringify(childKey);
-      } catch (e2) {
-        token = undefined;
-      }
-      if (token === undefined) {
-        token = String(childKey);
-      }
-      error = consumeToolSignatureChars(state, token.length + 1, childPath);
-      if (error) {
-        return { error: error };
-      }
-      child = toolArgValueSignature(value[childKey], state, childPath, depth + 1);
-      if (child.error) {
-        return child;
-      }
-      parts.push(token + ':' + child.value);
-    }
-    error = consumeToolSignatureChars(state, parts.length + 1, key);
-    return error ? { error: error } : { value: '{' + parts.join(',') + '}' };
-  }
-
-  token = type + ':' + String(value);
-  error = consumeToolSignatureChars(state, token.length, key);
-  return error ? { error: error } : { value: token };
-}
-
-function validateToolArgValue(value, schema, key, state, depth, root) {
-  var type;
-  var required;
-  var properties;
-  var itemSchema;
-  var i;
-  var matched;
-  var childKey;
-  var childPath;
-  var collectionCount;
-  var argError;
-  var hasObjectShape;
-  var seenUniqueItems;
-  var signature;
-  var enumCandidate;
-  var enumValueSignature;
-  var enumCandidateSignature;
-
-  if (!isObjectValue(schema)) {
-    return '';
-  }
-  if (depth > TOOL_VALIDATION_MAX_DEPTH) {
-    return (key || 'Tool arguments') + ' exceeds maximum validation depth ' + TOOL_VALIDATION_MAX_DEPTH;
-  }
-  argError = consumeToolValidationWork(state, 1, key);
-  if (argError) {
-    return argError;
-  }
-
-  type = schema.type;
-  if (type) {
-    if (isArrayValue(type)) {
-      matched = false;
-      for (i = 0; i < type.length; i += 1) {
-        if (valueMatchesType(value, type[i])) {
-          matched = true;
-          break;
-        }
-      }
-      if (!matched) {
-        if (root) {
-          return 'Tool arguments must be a JSON object';
-        }
-        return key + ' must be ' + type.join(' or ');
-      }
-    } else if (!valueMatchesType(value, type)) {
-      if (root && type === 'object') {
-        return 'Tool arguments must be a JSON object';
-      }
-      return key + ' must be ' + articleFor(type) + ' ' + type;
-    }
-  }
-
-  if (isArrayValue(schema.enum) && schema.enum.length) {
-    matched = false;
-    enumValueSignature = null;
-    for (i = 0; i < schema.enum.length; i += 1) {
-      enumCandidate = schema.enum[i];
-      if (value !== null && enumCandidate !== null && typeof value === 'object' && typeof enumCandidate === 'object') {
-        if (isArrayValue(value) !== isArrayValue(enumCandidate)) {
-          continue;
-        }
-        if (!enumValueSignature) {
-          enumValueSignature = toolArgValueSignature(value, state, key, depth + 1);
-          if (enumValueSignature.error) {
-            return enumValueSignature.error;
-          }
-        }
-        enumCandidateSignature = toolArgValueSignature(enumCandidate, state, key, depth + 1);
-        if (enumCandidateSignature.error) {
-          return enumCandidateSignature.error;
-        }
-        matched = enumValueSignature.value === enumCandidateSignature.value;
-      } else {
-        matched = argValuesEqual(value, enumCandidate);
-      }
-      if (matched) {
-        break;
-      }
-    }
-    if (!matched) {
-      return key + ' must be one of ' + schema.enum.map(function(v) { return String(v); }).join(', ');
-    }
-  }
-
-  if (schema.minimum !== undefined && typeof value === 'number' && value < schema.minimum) {
-    return key + ' must be ' + schema.minimum + ' or greater';
-  }
-  if (schema.maximum !== undefined && typeof value === 'number' && value > schema.maximum) {
-    return key + ' must be ' + schema.maximum + ' or less';
-  }
-  if (schema.minLength !== undefined && typeof value === 'string' && value.length < schema.minLength) {
-    return key + ' must have length ' + schema.minLength + ' or greater';
-  }
-  if (schema.maxLength !== undefined && typeof value === 'string' && value.length > schema.maxLength) {
-    return key + ' exceeds max length ' + schema.maxLength;
-  }
-
-  if (isArrayValue(value)) {
-    if (schema.minItems !== undefined && value.length < schema.minItems) {
-      if (schema.minItems === 1 && value.length === 0) {
-        return key + ' must be nonempty';
-      }
-      return key + ' must contain at least ' + schema.minItems + ' item(s)';
-    }
-    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
-      return key + ' must contain no more than ' + schema.maxItems + ' item(s)';
-    }
-    itemSchema = schema.items;
-    if (isObjectValue(itemSchema)) {
-      for (i = 0; i < value.length; i += 1) {
-        argError = validateToolArgValue(value[i], itemSchema, key + '[' + i + ']', state, depth + 1, false);
-        if (argError) {
-          return argError;
-        }
-      }
-    } else if (schema.uniqueItems !== true) {
-      argError = consumeToolValidationWork(state, value.length, key);
-      if (argError) {
-        return argError;
-      }
-    }
-    if (schema.uniqueItems === true) {
-      seenUniqueItems = Object.create(null);
-      for (i = 0; i < value.length; i += 1) {
-        signature = toolArgValueSignature(value[i], state, key + '[' + i + ']', depth + 1);
-        if (signature.error) {
-          return signature.error;
-        }
-        if (hasOwn(seenUniqueItems, signature.value)) {
-          return key + ' must contain unique items';
-        }
-        seenUniqueItems[signature.value] = true;
-      }
-    }
-  }
-
-  required = isArrayValue(schema.required) ? schema.required : [];
-  properties = isObjectValue(schema.properties) ? schema.properties : {};
-  hasObjectShape = schema.type === 'object' || schema.properties !== undefined || required.length > 0;
-  if (hasObjectShape && !isObjectValue(value)) {
-    if (type && isArrayValue(type) && value === null && valueMatchesType(value, type[0])) {
-      return '';
-    }
-    if (!type) {
-      return root ? 'Tool arguments must be a JSON object' : key + ' must be an object';
-    }
-  }
-
-  if (isObjectValue(value)) {
-    if (required.length > TOOL_VALIDATION_MAX_OBJECT_PROPERTIES) {
-      return (key || 'Tool arguments') + ' schema exceeds validation property limit ' + TOOL_VALIDATION_MAX_OBJECT_PROPERTIES;
-    }
-    for (i = 0; i < required.length; i += 1) {
-      childPath = joinToolArgPath(key, required[i]);
-      if (!hasToolArgValue(value[required[i]])) {
-        return 'Missing required tool argument: ' + childPath;
-      }
-    }
-
-    if (schema.additionalProperties === false) {
-      collectionCount = 0;
-      for (childKey in value) {
-        if (!hasOwn(value, childKey)) {
-          continue;
-        }
-        collectionCount += 1;
-        if (collectionCount > TOOL_VALIDATION_MAX_OBJECT_PROPERTIES) {
-          return (key || 'Tool arguments') + ' exceeds validation property limit ' + TOOL_VALIDATION_MAX_OBJECT_PROPERTIES;
-        }
-        childPath = joinToolArgPath(key, childKey);
-        if (!hasOwn(properties, childKey)) {
-          return 'Unsupported tool argument: ' + childPath;
-        }
-        argError = validateToolArgValue(value[childKey], properties[childKey], childPath, state, depth + 1, false);
-        if (argError) {
-          return argError;
-        }
-      }
-    } else {
-      collectionCount = 0;
-      for (childKey in properties) {
-        if (!hasOwn(properties, childKey) || !hasOwn(value, childKey)) {
-          continue;
-        }
-        collectionCount += 1;
-        if (collectionCount > TOOL_VALIDATION_MAX_OBJECT_PROPERTIES) {
-          return (key || 'Tool arguments') + ' schema exceeds validation property limit ' + TOOL_VALIDATION_MAX_OBJECT_PROPERTIES;
-        }
-        childPath = joinToolArgPath(key, childKey);
-        argError = validateToolArgValue(value[childKey], properties[childKey], childPath, state, depth + 1, false);
-        if (argError) {
-          return argError;
-        }
-      }
-    }
-  }
-
-  return '';
-}
-
-function validateToolArgs(args, schema) {
-  return validateToolArgValue(args, schema || {}, '', { work: 0, signatureChars: 0 }, 0, true);
-}
-
 function isIndependentReadTool(toolInfo) {
   if (toolInfo && toolInfo.kind === 'mcp') {
     var names = toolInfo.server && toolInfo.server.readOnlyTools;
@@ -4499,7 +4124,10 @@ function runToolCalls(requestId, toolCalls, toolMap, callback) {
         };
       }
     }
-    validationError = typeof toolInfo.validate === 'function' ? toolInfo.validate(args) : validateToolArgs(args, toolInfo.parameters);
+    if (typeof toolInfo.validate !== 'function' && toolValidation.allowsArgumentCoercion(toolInfo)) {
+      args = toolValidation.coerceToolArgs(args, toolInfo.parameters);
+    }
+    validationError = typeof toolInfo.validate === 'function' ? toolInfo.validate(args) : toolValidation.validateToolArgs(args, toolInfo.parameters);
     if (validationError) {
       return {
         index: index,
@@ -4686,6 +4314,10 @@ module.exports = {
   discoverPhoneTools: discoverPhoneTools,
   warmMcpTools: warmMcpTools,
   cancelMcpRequest: cancelMcpRequest,
+  parseMcpServers: parseMcpServers,
+  isValidMcpUrl: isValidMcpUrl,
+  initializeMcpServer: initializeMcpServer,
+  listAllMcpTools: listAllMcpTools,
   runToolCalls: runToolCalls,
   formatToolCallLabel: formatToolCallLabel,
   formatToolWords: formatToolWords

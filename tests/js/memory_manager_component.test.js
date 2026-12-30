@@ -3,7 +3,7 @@
 var test = require('node:test');
 var assert = require('node:assert/strict');
 var JSDOM = require('jsdom').JSDOM;
-var component = require('../../src/pkjs/memory_manager_component');
+var component = require('../legacy/memory_manager_component');
 
 function createItem() {
   var dom = new JSDOM('<!doctype html><html><body>' + component.template + '</body></html>');

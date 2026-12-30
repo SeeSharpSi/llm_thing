@@ -1,4 +1,5 @@
 #include "llm_core.h"
+#include "voice_decoder.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -50,6 +51,17 @@ static void test_setting_normalizers(void) {
   EXPECT_EQ_INT(llm_normalize_scroll_lines(1), 1);
   EXPECT_EQ_INT(llm_normalize_scroll_lines(10), 10);
   EXPECT_EQ_INT(llm_normalize_scroll_lines(11), 3);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(15), 15);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(30), 30);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(45), 45);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(60), 60);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(75), 75);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(90), 90);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(100), 100);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(-1), 45);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(0), 45);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(46), 45);
+  EXPECT_EQ_INT(llm_normalize_playback_volume(101), 45);
 }
 
 static void test_utf8_prefixes(void) {
@@ -320,7 +332,21 @@ static void test_progress_scroll_does_not_read_layout_metrics(void) {
   EXPECT_EQ_INT(height, source_height);
 }
 
+static void test_voice_decoder(void) {
+  VoiceDecoder decoder = {0};
+  EXPECT_EQ_INT(voice_decode(&decoder, 7), 11);
+  EXPECT_EQ_INT(voice_decode(&decoder, 15), -19);
+  for (int i = 0; i < 100; i++) voice_decode(&decoder, 7);
+  EXPECT_EQ_INT(decoder.prediction, 32767);
+  EXPECT_EQ_INT(decoder.index, 88);
+  for (int i = 0; i < 100; i++) voice_decode(&decoder, 15);
+  EXPECT_EQ_INT(decoder.prediction, -32768);
+  for (int i = 0; i < 100; i++) voice_decode(&decoder, 0);
+  EXPECT_EQ_INT(decoder.index, 0);
+}
+
 int main(void) {
+  test_voice_decoder();
   test_setting_normalizers();
   test_utf8_prefixes();
   test_response_append();

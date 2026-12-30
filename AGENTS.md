@@ -4,8 +4,8 @@
 - Pebble SDK watchapp, not watchface: `package.json` has `pebble.watchapp.watchface` set to `false`; app metadata, platforms, resources, and message keys live under `pebble`.
 - Watch-side entrypoint is `src/c/llm_thing2.c`: UI, SELECT dictation, scroll text, persisted font size, AppMessage request/response handling.
 - Pebble-independent watch algorithms live in `src/c/llm_core.c` and `src/c/llm_core.h`; keep this module free of Pebble SDK types so `tests/c/llm_core_test.c` can compile on the host.
-- Phone-side entrypoint is `src/pkjs/index.js`: Pebble lifecycle, Clay settings, and AppMessage routing. `model.js`, `tools.js`, `settings.js`, `chat_store.js`, and `watch.js` own phone-side behavior.
-- Settings UI is `src/pkjs/config.js` plus custom Clay component `src/pkjs/mcp_servers_component.js`; every `messageKey` must exist in `package.json` `pebble.messageKeys`.
+- Phone-side entrypoint is `src/pkjs/index.js`: Pebble lifecycle, bundled configuration messages, and AppMessage routing. `model.js` coordinates requests and tool rounds.
+- Settings UI lives in `src/config/` and `src/pkjs/config.js`. `scripts/build-config.js` generates `config.html`; `src/pkjs/config_bridge.js` handles the page's requests. Keep provider secrets on the phone. Every `messageKey` must exist in `package.json` `pebble.messageKeys`.
 - Keep most logic on the phone side; watch C code should stay minimal and focus on UI, dictation, persistence, and AppMessage plumbing.
 
 ## Architecture Rules
@@ -17,7 +17,7 @@
 ## Commands
 - Run `npm test` for JavaScript, contract, DOM, and host-C unit tests.
 - Run `npm run test:js` or `npm run test:c` for focused suites; `npm run test:coverage` reports JavaScript coverage without enforcing a threshold.
-- Primary verification: `pebble build` builds every platform in `package.json` `targetPlatforms` (`aplite`, `basalt`, `chalk`, `diorite`, `emery`, `flint`, `gabbro`).
+- Primary verification: `pebble build` builds every platform in `package.json` `targetPlatforms` (`basalt`, `chalk`, `diorite`, `emery`, `flint`, `gabbro`).
 - After `pebble build`, run `npm run test:bundle` against the newly generated `build/pebble-js-app.js`.
 - After every update, run `pebble build` and then `pebble install --cloudpebble`.
 - Emulator install: `pebble install --emulator emery`; add `--logs` to stream logs during install, or use `pebble logs --emulator emery`.
@@ -39,7 +39,7 @@
 - Use deterministic fakes from `tests/js/helpers/` for `Pebble`, `XMLHttpRequest`, `localStorage`, timers, and external APIs. Tests must not call live model, MCP, Timeline, geolocation, or health services.
 - `tests/js/contracts.test.js` checks configuration/default/message-key and watch text-marker contracts, including the retained generated app-info, JSON key map, and C header.
 - `tests/js/mcp_servers_component.test.js` uses `jsdom`; other suites should not require a browser environment unless DOM behavior is under test.
-- `tests/c/run.sh` compiles only Pebble-independent `llm_core` code with the host compiler, warnings as errors, and UndefinedBehavior Sanitizer.
+- `tests/c/run.sh` compiles Pebble-independent core and text layout code with the host compiler, warnings as errors, and UndefinedBehavior Sanitizer.
 - `tests/integration/bundle.test.js` executes the generated PebbleKit bundle. Run it after `pebble build` locally; CI tests the committed bundle because CI does not install the Pebble SDK.
 - Known unfixed regressions are represented by `test.todo` cases. Do not convert them into assertions for broken behavior; enable them when implementing the corresponding fix.
 - The current suite has no `test.todo` cases. Add one only for a deliberately documented regression, not as a substitute for completing new behavior.
@@ -54,10 +54,10 @@
 - Dictation is behind `#if defined(PBL_MICROPHONE)`; keep non-microphone platforms building and showing unsupported text.
 - For new watch/phone messages, add keys in `package.json` `pebble.messageKeys`, rebuild, and commit the updated retained app-info, JSON key map, C header, and JS bundle.
 - Color settings (`TextColor`, `BackgroundColor`, `PromptBackgroundColor`, `BoldTextColor`) are stored as hex integers, synced from phone to watch, and persisted watch-side. On black-and-white platforms any non-`0x000000` value renders as white.
-- API requests use Responses format by default. `ApiMode` can explicitly select Responses or Chat Completions; `auto` uses `/chat/completions` endpoint detection.
+- `ApiMode` supports Responses, Chat Completions and Messages. Auto infers the protocol from the suffix, uses Chat Completions on versioned bases, and defaults to Responses for custom paths. Keep the negotiated protocol fixed for tool replay.
 - `MaxOutputTokens` is provider-shaped, and `ReasoningEffort` is Responses-only. Official OpenAI Responses requests use `store: false` and request encrypted reasoning content when reasoning is enabled.
 - Model retries are limited to one retry for network errors, timeouts, HTTP 408, HTTP 429, and HTTP 5xx. Keep ordinary HTTP 4xx failures non-retryable and preserve stale-request cancellation.
-- Web search is a hosted Responses `web_search` tool with one unsupported-tool fallback. Preserve citation URL extraction when changing provider parsing.
+- Web Fetch uses the phone-side `web_fetch` tool. Keep destination checks and response limits intact.
 - Live and persisted history both store answer-only assistant text. Preserve count, per-message, 12,000-character history, and tool-result budgets.
 - MCP tools are phone-side only: settings store servers in `McpServersJson`; `src/pkjs/tools.js` initializes remote MCP, exposes tools as `server__tool`, asks the model for tool calls, then sends final text to watch.
 - MCP uses Streamable HTTP protocol `2025-06-18`, paginated discovery, multi-event SSE parsing, bounded schemas/results, HTTPS except localhost, five-minute in-memory discovery/session caching, and one session reinitialization after HTTP 404.
@@ -65,4 +65,4 @@
 - Plugin action approval messages must match the active `RequestId` and explicit `ApprovalId`; denial, cancellation, stale approval, timeout, or transport failure must not invoke the action. Keep watch handling limited to displaying details and returning the decision; keep discovery, validation, and execution phone-side.
 - Timeline pin times must remain within two days in the past and one year in the future. Timeline PUT/DELETE requests may retry once because they are idempotent; do not add broad retries to non-idempotent mutations.
 - Successful LLM-created timeline pins are persisted phone-side in `src/pkjs/timeline_store.js` (`llm_thing_timeline_pins_v1`, cap 64) for same-ID full-replacement edits via list/edit tools; PUT to the same `/v1/user/pins/{id}` replaces the existing pin entirely.
-- `@rebble/clay` is exact-pinned at `1.0.10`, and Node.js versions are declared in `package.json` `engines`.
+- `@rebble/clay` is exact-pinned at `1.0.10` for legacy regression tests only. Node.js versions are declared in `package.json` `engines`.

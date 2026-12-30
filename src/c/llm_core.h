@@ -7,6 +7,7 @@
 #define LLM_FONT_SIZE_DEFAULT 18
 #define LLM_BUZZ_STRENGTH_DEFAULT 1
 #define LLM_SCROLL_LINES_DEFAULT 3
+#define LLM_PLAYBACK_VOLUME_DEFAULT 45
 #define LLM_APPROVAL_DETAIL_MAX_BYTES 600
 #define LLM_APPROVAL_TIMEOUT_MS 60000u
 
@@ -57,6 +58,7 @@ int llm_normalize_font_size(int size);
 int llm_smaller_font_size(int size);
 int llm_normalize_buzz_strength(int strength);
 int llm_normalize_scroll_lines(int lines);
+int llm_normalize_playback_volume(int volume);
 void llm_response_transfer_reset(LlmResponseTransfer *transfer);
 bool llm_response_transfer_start_request(LlmResponseTransfer *transfer, uint32_t request_id);
 bool llm_response_transfer_is_active_for_request(const LlmResponseTransfer *transfer,

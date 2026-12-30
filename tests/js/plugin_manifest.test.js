@@ -24,6 +24,7 @@ test('plugin consumer declares required permissions and persisted message key', 
     'Location',
     'Timeline',
     'Health',
+    'WatchMicrophone',
     'ShowNotifications'
   ]);
   assert.notEqual(pluginSourcesIndex, -1, 'PluginSourcesJson must remain declared');

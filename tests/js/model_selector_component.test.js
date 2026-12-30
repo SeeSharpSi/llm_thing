@@ -3,7 +3,7 @@
 var test = require('node:test');
 var assert = require('node:assert/strict');
 var JSDOM = require('jsdom').JSDOM;
-var component = require('../../src/pkjs/model_selector_component');
+var component = require('../legacy/model_selector_component');
 var clayConfig = require('../../src/pkjs/config');
 var FakeXHR = require('./helpers/fake_xhr');
 

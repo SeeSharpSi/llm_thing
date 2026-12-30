@@ -59,7 +59,15 @@ FakeXMLHttpRequest.prototype.abort = function() {
 
 FakeXMLHttpRequest.prototype.respond = function(status, body, headers) {
   this.status = status;
-  this.responseText = typeof body === 'string' ? body : JSON.stringify(body || {});
+  if (this.responseType === 'arraybuffer' &&
+      ((typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) ||
+       (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(body)))) {
+    this.response = body instanceof ArrayBuffer ? body :
+      body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
+    this.responseText = '';
+  } else {
+    this.responseText = typeof body === 'string' ? body : JSON.stringify(body || {});
+  }
   this.responseHeaders = headers || {};
   if (this.onload) {
     this.onload();

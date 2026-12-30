@@ -22,6 +22,43 @@ test('failed settings writes leave the previous model active', function() {
   assert.equal(settings.loadSettings().Model, 'first');
 });
 
+test('legacy fallback preserves the original on write failure and retries next load', function() {
+  const settings = require(settingsPath);
+  const copy = JSON.stringify({ Model: { value: 'saved' }, FontSize: '24', ConfigAction: 'delete_saved_chats' });
+  global.localStorage = new FakeLocalStorage({ 'clay-settings': copy, llm_thing_settings: '{' });
+  localStorage.failWrites = 1;
+  assert.equal(settings.loadSettings().Model, 'saved');
+  assert.equal(localStorage.getItem('clay-settings'), copy);
+  assert.equal(localStorage.getItem('llm_thing_settings'), '{');
+  assert.equal(settings.loadSettings().FontSize, 24);
+  const restored = JSON.parse(localStorage.getItem('llm_thing_settings'));
+  assert.equal(restored.Model, 'saved');
+  assert.equal(restored.ConfigAction, undefined);
+});
+
+test('current settings always win, including cleared credentials and disabled options', function() {
+  const settings = require(settingsPath);
+  global.localStorage = new FakeLocalStorage({
+    'clay-settings': JSON.stringify({ Endpoint: 'https://old.invalid', ApiKey: 'old', ShowThinking: true }),
+    llm_thing_settings: JSON.stringify({ Endpoint: 'https://new.invalid', ApiKey: '', ShowThinking: false })
+  });
+  const actual = settings.loadSettings();
+  assert.equal(actual.ApiKey, '');
+  assert.equal(actual.ShowThinking, false);
+  assert.equal(actual.Endpoint, 'https://new.invalid');
+});
+
+test('storage failures cannot silently replace current settings or acknowledge lost writes', function() {
+  const settings = require(settingsPath);
+  global.localStorage = new FakeLocalStorage({ 'clay-settings': '{"Model":"old"}' });
+  localStorage.getItem = function() { throw new Error('offline'); };
+  assert.throws(() => settings.loadSettings('configuration'), /storage unavailable/);
+  assert.equal(localStorage.values.llm_thing_settings, undefined);
+  global.localStorage = new FakeLocalStorage();
+  localStorage.setItem = function() {};
+  assert.equal(settings.saveSettings({ Model: 'lost' }), false);
+});
+
 test('DEFAULT_SETTINGS owns no transient configuration action fields', function() {
   var settings = require(settingsPath);
 
@@ -31,6 +68,11 @@ test('DEFAULT_SETTINGS owns no transient configuration action fields', function(
   assert.equal(settings.DEFAULT_SETTINGS.PebbleMemoryToolEnabled, false);
   assert.equal(settings.DEFAULT_SETTINGS.SleepToolEnabled, false);
   assert.equal(settings.DEFAULT_SETTINGS.SpeakerFeedbackEnabled, false);
+  assert.equal(settings.DEFAULT_SETTINGS.CustomTranscription, false);
+  assert.equal(settings.DEFAULT_SETTINGS.CustomTts, false);
+  assert.equal(settings.DEFAULT_SETTINGS.TtsPrompt, '');
+  assert.equal(settings.DEFAULT_SETTINGS.PlaybackVolume, 45);
+  assert.equal(settings.DEFAULT_SETTINGS.ProvidersJson, '[]');
   assert.equal(settings.DEFAULT_SETTINGS.PluginSourcesJson, '[]');
   assert.equal(settings.DEFAULT_SETTINGS.PluginActionsJson, '[]');
   assert.equal(settings.DEFAULT_SETTINGS.McpDiscoveryTimeoutMs, 3000);
@@ -62,6 +104,20 @@ test('extend applies defaults, unwraps Clay values, and normalizes toggles', fun
   assert.equal(result.Endpoint, settings.DEFAULT_SETTINGS.Endpoint);
 });
 
+test('PlaybackVolume normalizes to stepped speaker volumes with medium default', function() {
+  var settings = require(settingsPath);
+
+  settings.PLAYBACK_VOLUMES.forEach(function(volume) {
+    assert.equal(settings.extend(settings.DEFAULT_SETTINGS, { PlaybackVolume: volume }).PlaybackVolume, volume);
+    assert.equal(settings.extend(settings.DEFAULT_SETTINGS, { PlaybackVolume: String(volume) }).PlaybackVolume, volume);
+    assert.equal(settings.extend(settings.DEFAULT_SETTINGS, { PlaybackVolume: { value: String(volume) } }).PlaybackVolume, volume);
+  });
+  [0, 1, 44, 46, 99, 101, -15, 'bad', null, undefined].forEach(function(value) {
+    assert.equal(settings.extend(settings.DEFAULT_SETTINGS, { PlaybackVolume: value }).PlaybackVolume, 45,
+      JSON.stringify(value) + ' falls back to medium');
+  });
+});
+
 test('SpeakerFeedbackEnabled normalizes boolean and Clay toggle values', function() {
   var settings = require(settingsPath);
   var values = [
@@ -86,6 +142,33 @@ test('SpeakerFeedbackEnabled normalizes boolean and Clay toggle values', functio
       JSON.stringify(entry[0]) + ' normalizes to ' + entry[1]
     );
   });
+});
+
+test('experimental mode settings enforce mutual exclusions', function() {
+  var settings = require(settingsPath);
+
+  var direct = settings.extend(settings.DEFAULT_SETTINGS, {
+    AudioMode: true, CustomTranscription: true, SpokenReplies: true, CustomTts: true
+  });
+  assert.equal(direct.AudioMode, true);
+  assert.equal(direct.SpokenReplies, true);
+  assert.equal(direct.CustomTranscription, false);
+  assert.equal(direct.CustomTts, false);
+
+  var voice = settings.extend(settings.DEFAULT_SETTINGS, {
+    AudioMode: false, CustomTranscription: true, SpokenReplies: true, CustomTts: true
+  });
+  assert.equal(voice.CustomTranscription, true);
+  assert.equal(voice.CustomTts, true);
+  assert.equal(voice.AudioMode, false);
+  assert.equal(voice.SpokenReplies, false);
+
+  var normalTts = settings.extend(settings.DEFAULT_SETTINGS, {
+    AudioMode: false, CustomTranscription: false, SpokenReplies: true, CustomTts: true
+  });
+  assert.equal(normalTts.CustomTts, true);
+  assert.equal(normalTts.SpokenReplies, false);
+  assert.equal(normalTts.AudioMode, false);
 });
 
 test('extend clamps numeric settings and enforces font choices', function() {

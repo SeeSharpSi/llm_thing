@@ -119,6 +119,36 @@ test('returns manual-entry status for missing settings and provider failures', f
   assert.match(result.status, /timed out/);
 });
 
+test('provider headers scope phone discovery and cannot follow endpoint changes', function() {
+  const row = { name: 'X-Session', value: 'fixture-secret' };
+  const record = { origin: 'https://example.test', rows: [row] };
+  const settings = { Endpoint: 'https://example.test/v1', ApiKey: 'key', ProviderHeadersJson: JSON.stringify(record) };
+  discovery.refresh(settings, function() {});
+  const request = FakeXMLHttpRequest.last();
+  assert.equal(request.headers[row.name], row.value);
+  request.respond(200, { data: [{ id: 'private-model' }] });
+  assert.deepEqual(discovery.getCached(settings).models, ['private-model']);
+  assert.ok(!localStorage.getItem(discovery.cacheKey).includes(row.value));
+  row.value = 'another-token';
+  settings.ProviderHeadersJson = JSON.stringify(record);
+  assert.deepEqual(discovery.getCached(settings).models, []);
+  settings.Endpoint = 'https://elsewhere.test/v1';
+  discovery.refresh(settings, result => assert.match(result.status, /Endpoint changed/));
+  assert.equal(FakeXMLHttpRequest.instances.length, 1);
+});
+
+test('invalid, duplicate and reserved provider headers fail before sending', function() {
+  const origin = 'https://example.test';
+  const good = { name: 'X-Session', value: 'fixture' };
+  for (const row of [{ name: 'x-session', value: 'other' }, { name: 'Authorization', value: 'other' },
+    { name: 'X-Bad', value: 'first\r\nsecond' }, { name: 'bad:name', value: 'value' }]) {
+    discovery.refresh({ Endpoint: origin + '/v1', ApiKey: 'key',
+      ProviderHeadersJson: JSON.stringify({ origin, rows: [good, row] })
+    }, result => assert.match(result.status, /header/i));
+  }
+  assert.equal(FakeXMLHttpRequest.instances.length, 0);
+});
+
 test('cached lookup gives immediate manual-entry guidance for missing or invalid settings', function() {
   assert.match(discovery.getCached({ Endpoint: '', ApiKey: 'secret' }).status, /endpoint/);
   assert.match(discovery.getCached({ Endpoint: 'https://example.test/v1/responses', ApiKey: '' }).status, /API key/);

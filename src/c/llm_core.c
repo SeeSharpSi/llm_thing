@@ -42,6 +42,21 @@ int llm_normalize_scroll_lines(int lines) {
   return LLM_SCROLL_LINES_DEFAULT;
 }
 
+int llm_normalize_playback_volume(int volume) {
+  switch (volume) {
+    case 15:
+    case 30:
+    case 45:
+    case 60:
+    case 75:
+    case 90:
+    case 100:
+      return volume;
+    default:
+      return LLM_PLAYBACK_VOLUME_DEFAULT;
+  }
+}
+
 void llm_response_transfer_reset(LlmResponseTransfer *transfer) {
   if (!transfer) {
     return;

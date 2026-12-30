@@ -77,6 +77,22 @@ function createBundleHarness(storageValues, manualSends, pluginOptions) {
   };
 }
 
+function configRequest(pebble, data) {
+  const replies = [];
+  pebble.emit('configmessage', {
+    data: JSON.parse(JSON.stringify(data)),
+    respond: reply => replies.push(JSON.parse(JSON.stringify(reply)))
+  });
+  assert.equal(replies.length, 1, data.type);
+  return replies[0];
+}
+
+function saveDraft(pebble, updates) {
+  const loaded = configRequest(pebble, { type: 'load' });
+  assert.equal(loaded.ok, true);
+  return configRequest(pebble, { type: 'save', settings: { ...loaded.settings, ...updates } });
+}
+
 function createManualTimers() {
   var scheduled = [];
   var nextId = 1;
@@ -232,6 +248,690 @@ function emitActionApproval(pebble, requestId, approvalId, decision) {
   } });
 }
 
+function audioHarness(overrides) {
+  const settings = Object.assign({
+    Endpoint: 'https://text.invalid/v1/responses', ApiKey: 'text-only', Model: 'text',
+    AudioMode: true, AudioEndpoint: 'https://voice.invalid/v1', AudioModel: 'voice',
+    AudioApiKey: 'audio-only', SpokenReplies: true, ConfirmPlayback: true,
+    PebbleMemoryToolEnabled: true, MaxToolCalls: 1, PreserveChats: true
+  }, overrides);
+  const harness = createBundleHarness({ llm_thing_settings: JSON.stringify(settings) });
+  const pebble = harness.pebble;
+  const send = payload => pebble.emit('appmessage', { payload: { RequestId: 913, ...payload } });
+  pebble.emit('ready');
+  send({ AudioStart: 1 });
+  pebble.emit('audiostreamstart', { sampleRate: 16000, format: 'pcm16le' });
+  const samples = new Int16Array(4000);
+  for (let i = 0; i < samples.length; i++) samples[i] = 12000 * Math.sin(i / 8);
+  pebble.emit('audiostream', { data: samples.buffer });
+  return { ...harness, send, samples, settings };
+}
+
+function accessHeaders(origin, value) {
+  return JSON.stringify({ origin, rows: [
+    { name: 'X-Client', value: 'client' },
+    { name: 'X-Session', value }
+  ] });
+}
+
+function acceptTranscription(transcript) {
+  const request = FakeXMLHttpRequest.last();
+  assert.equal(request.url, 'https://voice.invalid/v1/audio/transcriptions');
+  const body = Buffer.from(request.body).toString('latin1');
+  assert.match(body, /name="model"\r\n\r\nvoice\r\n/);
+  assert.match(body, /name="file"; filename="speech\.wav"/);
+  assert.ok(request.body && typeof request.body.byteLength === 'number');
+  request.respond(200, { text: transcript || 'Voice transcript' });
+  return FakeXMLHttpRequest.last();
+}
+
+function submitRecording(harness, transcript) {
+  harness.send({ AudioSubmit: 1 });
+  harness.pebble.emit('audiostreamstop', {});
+  return acceptTranscription(transcript);
+}
+
+function startRecording(pebble, requestId, samples) {
+  pebble.emit('appmessage', { payload: { RequestId: requestId, AudioStart: 1 } });
+  pebble.emit('audiostreamstart', { sampleRate: 16000, format: 'pcm16le' });
+  pebble.emit('audiostream', { data: samples.buffer });
+}
+
+function standaloneAudioReplies(pebble, requestId) {
+  return pebble.messages.filter(function(message) {
+    return message.AudioReply !== undefined && !message.ResponseDone &&
+      Number(message.RequestId) === Number(requestId);
+  });
+}
+
+function customTtsHarness(overrides) {
+  const providers = [
+    { id: 'main', name: 'Main', endpoint: 'https://main.invalid/v1', apiKey: 'main-key',
+      headers: [], models: ['main-model'] },
+    { id: 'tts', name: 'TTS', endpoint: 'https://tts.invalid/v1', apiKey: 'tts-key',
+      headers: [], models: ['tts-model'] }
+  ];
+  const settings = Object.assign({
+    ProvidersJson: JSON.stringify(providers), MainProviderId: 'main', Model: 'main-model',
+    TtsProviderId: 'tts', TtsModel: 'tts-model', CustomTts: true,
+    ConfirmPlayback: true, PlaybackVolume: 75, MaxToolCalls: 0
+  }, overrides);
+  const harness = createBundleHarness({ llm_thing_settings: JSON.stringify(settings) });
+  harness.pebble.emit('ready');
+  return harness;
+}
+
+test('Direct Audio sends WAV and tool follow-ups only to the audio provider and keeps recordings out of history', () => {
+  const { pebble, send, samples, localStorage, settings } = audioHarness({
+    ProviderHeadersJson: accessHeaders('https://text.invalid', 'text-token'),
+    AudioHeadersJson: accessHeaders('https://voice.invalid', 'voice-token')
+  });
+  assert.ok(pebble.messages.some(m => m.AudioReady && m.RequestId === 913));
+  send({ AudioSubmit: 1 });
+  assert.equal(FakeXMLHttpRequest.last(), undefined);
+  pebble.emit('audiostreamstop', {});
+  const transcribeRequest = FakeXMLHttpRequest.last();
+  assert.equal(transcribeRequest.url, 'https://voice.invalid/v1/audio/transcriptions');
+  assert.equal(transcribeRequest.headers.Authorization, 'Bearer audio-only');
+  assert.equal(transcribeRequest.headers['X-Session'], 'voice-token');
+  const multipart = Buffer.from(transcribeRequest.body).toString('latin1');
+  assert.match(multipart, /name="model"\r\n\r\nvoice\r\n/);
+  assert.match(multipart, /name="file"; filename="speech\.wav"/);
+  assert.ok(multipart.includes(Buffer.from(samples.buffer).toString('latin1')));
+  transcribeRequest.respond(200, { text: 'First spoken question' });
+  const first = FakeXMLHttpRequest.last();
+  const body = JSON.parse(first.body);
+  assert.equal(first.url, 'https://voice.invalid/v1/chat/completions');
+  assert.equal(first.headers.Authorization, 'Bearer audio-only');
+  assert.equal(first.headers['X-Session'], 'voice-token');
+  assert.equal(body.model, 'voice');
+  assert.deepEqual(body.audio, { format: 'wav', voice: 'alloy' });
+  assert.deepEqual(body.modalities, ['text', 'audio']);
+  const audio = body.messages.at(-1).content[0].input_audio;
+  const wav = Buffer.from(audio.data, 'base64');
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wav.readUInt32LE(24), 16000);
+  assert.deepEqual(wav.subarray(44), Buffer.from(samples.buffer));
+  first.respond(200, { choices: [{ message: { role: 'assistant', tool_calls: [{
+    id: 'memory', type: 'function', function: { name: 'pebble_memory_search', arguments: '{}' }
+  }] } }] });
+  const follow = FakeXMLHttpRequest.last();
+  assert.notEqual(follow, first);
+  assert.equal(follow.url, first.url);
+  assert.equal(follow.headers.Authorization, 'Bearer audio-only');
+  assert.equal(follow.headers['X-Session'], 'voice-token');
+  const result = JSON.parse(follow.body).messages.find(m => m.role === 'tool');
+  assert.equal(result.tool_call_id, 'memory');
+  assert.match(result.content, /items/);
+  follow.respond(200, { choices: [{ message: { audio: { data: audio.data, transcript: 'Hello' } } }] });
+  const done = pebble.messages.find(m => m.ResponseDone);
+  assert.equal(done.ConfirmPlayback, 1);
+  assert.equal(done.PlaybackVolume, 45);
+  assert.equal(done.AudioReply, 1000);
+  assert.ok(pebble.messages.some(m => m.ResponseChunk === 'Hello'));
+  assert.equal(standaloneAudioReplies(pebble, 913).length, 0, 'inline audio stays bundled with ResponseDone');
+  assert.ok(!pebble.messages.some(m => m.AudioBytes));
+  send({ RequestId: 912, AudioOffset: 0 });
+  assert.ok(!pebble.messages.some(m => m.AudioBytes));
+  send({ AudioOffset: 0 });
+  assert.equal(pebble.messages.at(-1).AudioBytes.length, 880);
+  send({ AudioOffset: 880 });
+  assert.equal(pebble.messages.at(-1).AudioBytes.length, 120);
+  assert.ok(!JSON.stringify(localStorage.values).includes(audio.data));
+  assert.deepEqual(JSON.parse(localStorage.getItem('llm_thing_settings')), settings);
+  localStorage.setItem('llm_thing_settings', JSON.stringify({ ...settings, AudioMode: false }));
+  send({ RequestId: 914, RequestText: 'Continue' });
+  assert.equal(FakeXMLHttpRequest.last().url, settings.Endpoint);
+  assert.equal(FakeXMLHttpRequest.last().headers.Authorization, 'Bearer text-only');
+  assert.equal(FakeXMLHttpRequest.last().headers['X-Session'], 'text-token');
+  assert.ok(!FakeXMLHttpRequest.last().body.includes(audio.data));
+  assert.match(FakeXMLHttpRequest.last().body, /First spoken question/);
+  assert.match(FakeXMLHttpRequest.last().body, /Hello/);
+});
+
+test('Direct Audio transcribes each recording and sends earlier transcripts as conversation history', () => {
+  const harness = audioHarness({ MaxToolCalls: 0, AudioVoice: '' });
+  const firstChat = submitRecording(harness, 'Hello from the watch.');
+  assert.equal(firstChat.url, 'https://voice.invalid/v1/chat/completions');
+  firstChat.respond(200, { choices: [{ message: { content: 'Hello!' } }] });
+  FakeXMLHttpRequest.last().respond(200, testWav(2400, 24000), { 'content-type': 'audio/wav' });
+  assert.ok(harness.pebble.messages.some(m => m.ResponseDone));
+
+  const samples = new Int16Array(4000);
+  startRecording(harness.pebble, 914, samples);
+  harness.pebble.emit('appmessage', { payload: { RequestId: 914, AudioSubmit: 1 } });
+  harness.pebble.emit('audiostreamstop', {});
+  const transcribe = FakeXMLHttpRequest.last();
+  assert.equal(transcribe.url, 'https://voice.invalid/v1/audio/transcriptions');
+  transcribe.respond(200, { text: 'What did I say before?' });
+  const secondChat = FakeXMLHttpRequest.last();
+  assert.equal(secondChat.url, 'https://voice.invalid/v1/chat/completions');
+  const messages = JSON.parse(secondChat.body).messages;
+  assert.deepEqual(messages.map(m => [m.role, typeof m.content === 'string' ? m.content : '[audio]']), [
+    ['system', messages[0].content],
+    ['user', 'Hello from the watch.'],
+    ['assistant', 'Hello!'],
+    ['user', '[audio]']
+  ]);
+});
+
+test('Direct Audio continues without transcript when transcription is unavailable', () => {
+  const harness = audioHarness({ MaxToolCalls: 0, SpokenReplies: false });
+  harness.send({ AudioSubmit: 1 });
+  harness.pebble.emit('audiostreamstop', {});
+  const transcribe = FakeXMLHttpRequest.last();
+  assert.equal(transcribe.url, 'https://voice.invalid/v1/audio/transcriptions');
+  transcribe.respond(404, 'no transcription endpoint');
+  const chat = FakeXMLHttpRequest.last();
+  assert.equal(chat.url, 'https://voice.invalid/v1/chat/completions');
+  chat.respond(200, { choices: [{ message: { content: 'Answer' } }] });
+  assert.ok(harness.pebble.messages.some(m => m.ResponseDone));
+
+  startRecording(harness.pebble, 914, new Int16Array(4000));
+  harness.pebble.emit('appmessage', { payload: { RequestId: 914, AudioSubmit: 1 } });
+  harness.pebble.emit('audiostreamstop', {});
+  const secondTranscribe = FakeXMLHttpRequest.last();
+  assert.equal(secondTranscribe.url, 'https://voice.invalid/v1/audio/transcriptions');
+  secondTranscribe.respond(500, 'failed');
+  const secondChat = FakeXMLHttpRequest.last();
+  assert.equal(secondChat.url, 'https://voice.invalid/v1/chat/completions');
+  const history = JSON.parse(secondChat.body).messages;
+  assert.equal(history[1].content, '[Voice message]');
+  assert.equal(history[2].content, 'Answer');
+});
+
+test('Direct Audio never uploads canceled, unconfigured, interrupted or stale recordings', () => {
+  const valid = audioHarness({});
+  valid.pebble.emit('audiostreamstop', {});
+  valid.send({ AudioSubmit: 1 });
+  assert.equal(FakeXMLHttpRequest.instances.length, 1);
+  const request = FakeXMLHttpRequest.last();
+  assert.equal(request.url, 'https://voice.invalid/v1/audio/transcriptions');
+  valid.send({ RequestCancel: 1 });
+  assert.equal(request.aborted, true);
+  valid.send({ AudioSubmit: 1 });
+  assert.equal(FakeXMLHttpRequest.instances.length, 1, 'no chat request after cancel');
+
+  for (const overrides of [{ AudioEndpoint: '' }, { AudioMode: false }]) {
+    const { pebble, send } = audioHarness(overrides);
+    pebble.emit('audiostreamstop', {});
+    send({ RequestId: 911, AudioSubmit: 1 });
+    send({ RequestCancel: 1 });
+    send({ AudioSubmit: 1 });
+    assert.equal(FakeXMLHttpRequest.instances.length, 0);
+  }
+});
+
+test('Direct Audio accepts stop before submit without borrowing the main API key or requesting speech', () => {
+  const { pebble, send, settings } = audioHarness({ AudioApiKey: '', SpokenReplies: false, MaxToolCalls: 0,
+    ProviderHeadersJson: accessHeaders('https://text.invalid', 'text-token') });
+  pebble.emit('audiostreamstop', {});
+  assert.equal(FakeXMLHttpRequest.instances.length, 0);
+  send({ AudioSubmit: 1 });
+  send({ AudioSubmit: 1 });
+  assert.equal(FakeXMLHttpRequest.instances.length, 1);
+  const transcription = FakeXMLHttpRequest.last();
+  assert.equal(transcription.url, 'https://voice.invalid/v1/audio/transcriptions');
+  assert.equal(transcription.headers.Authorization, undefined);
+  assert.equal(transcription.headers['X-Session'], undefined);
+  transcription.respond(200, { text: 'Text only' });
+  const request = FakeXMLHttpRequest.last();
+  assert.notEqual(request, transcription);
+  assert.equal(JSON.parse(request.body).modalities, undefined);
+  request.respond(200, { choices: [{ message: { content: 'Text only' } }] });
+  assert.ok(pebble.messages.some(m => m.ResponseDone && !m.AudioReply));
+});
+
+function testWav(frames, rate) {
+  const buffer = Buffer.alloc(44 + frames * 2);
+  buffer.write('RIFF', 0); buffer.writeUInt32LE(36 + frames * 2, 4); buffer.write('WAVEfmt ', 8);
+  buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(rate, 24); buffer.writeUInt32LE(rate * 2, 28);
+  buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34); buffer.write('data', 36);
+  buffer.writeUInt32LE(frames * 2, 40);
+  for (let i = 0; i < frames; i++) buffer.writeInt16LE(Math.round(10000 * Math.sin(i / 7)), 44 + i * 2);
+  return buffer;
+}
+
+test('Spoken replies fall back to the audio provider speech endpoint for text answers', () => {
+  const harness = audioHarness({
+    AudioVoice: '', MaxToolCalls: 0,
+    AudioHeadersJson: accessHeaders('https://voice.invalid', 'voice-token')
+  });
+  const chat = submitRecording(harness, 'Hello there');
+  chat.respond(200, { choices: [{ message: { role: 'assistant', content: 'Hello there' } }] });
+  const speech = FakeXMLHttpRequest.last();
+  assert.notEqual(speech, chat);
+  assert.equal(speech.url, 'https://voice.invalid/v1/audio/speech');
+  assert.equal(speech.headers.Authorization, 'Bearer audio-only');
+  assert.equal(speech.headers['X-Session'], 'voice-token');
+  assert.equal(speech.responseType, 'arraybuffer');
+  assert.deepEqual(JSON.parse(speech.body), {
+    model: 'voice', input: 'Hello there', response_format: 'wav'
+  });
+  assert.ok(harness.pebble.messages.some(m => m.ResponseChunk === 'Hello there'),
+    'text arrives before speech synthesis settles');
+  const done = harness.pebble.messages.find(m => m.ResponseDone);
+  assert.ok(done, 'ResponseDone arrives before speech synthesis settles');
+  assert.equal(done.AudioReply, undefined);
+  assert.equal(standaloneAudioReplies(harness.pebble, 913).length, 0);
+  harness.send({ RequestId: 913, AudioOffset: 0 });
+  assert.ok(!harness.pebble.messages.some(m => m.AudioBytes), 'audio is unavailable before synthesis succeeds');
+  speech.respond(200, testWav(2400, 24000), { 'content-type': 'audio/wav' });
+  const replies = standaloneAudioReplies(harness.pebble, 913);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].RequestId, 913);
+  assert.equal(replies[0].AudioReply, 400);
+  assert.equal(replies[0].ConfirmPlayback, 1);
+  assert.equal(replies[0].PlaybackVolume, 45);
+  assert.equal(done.AudioReply, undefined);
+  harness.send({ RequestId: 913, AudioOffset: 0 });
+  assert.equal(harness.pebble.messages.at(-1).AudioBytes.length, 400);
+});
+
+test('Spoken reply synthesis sends configured voice and text still succeeds when speech fails', () => {
+  const first = audioHarness({ AudioVoice: 'female', MaxToolCalls: 0 });
+  const chat = submitRecording(first, 'Spoken');
+  chat.respond(200, { choices: [{ message: { content: 'Spoken' } }] });
+  const speech = FakeXMLHttpRequest.last();
+  assert.equal(JSON.parse(speech.body).voice, 'female');
+  const done = first.pebble.messages.find(m => m.ResponseDone);
+  assert.ok(done, 'ResponseDone arrives before speech synthesis settles');
+  assert.equal(done.AudioReply, undefined);
+  assert.ok(first.pebble.messages.some(m => m.ResponseChunk === 'Spoken'),
+    'text arrives before speech synthesis settles');
+  assert.equal(standaloneAudioReplies(first.pebble, 913).length, 0);
+  first.send({ RequestId: 913, AudioOffset: 0 });
+  assert.ok(!first.pebble.messages.some(m => m.AudioBytes), 'audio is unavailable before synthesis settles');
+  speech.respond(500, 'failed');
+  assert.equal(done.AudioReply, undefined);
+  assert.equal(first.pebble.messages.filter(m => m.AudioReply !== undefined && Number(m.RequestId) === 913).length, 0,
+    'failed speech sends no standalone AudioReply');
+  first.send({ RequestId: 913, AudioOffset: 0 });
+  assert.ok(!first.pebble.messages.some(m => m.AudioBytes), 'failed speech sends no audio bytes');
+});
+
+function customTranscriptionHarness(overrides) {
+  const providers = [
+    { id: 'p1', name: 'Main', endpoint: 'https://main.invalid/v1', apiKey: 'main-key',
+      headers: [{ name: 'X-Main', value: 'one' }], models: ['main-model'] },
+    { id: 'p2', name: 'ASR', endpoint: 'https://asr.invalid/v1', apiKey: 'asr-key',
+      headers: [{ name: 'X-ASR', value: 'two' }], models: ['asr-model'] },
+    { id: 'p3', name: 'Voice', endpoint: 'https://voice.invalid/v1', apiKey: 'voice-key',
+      headers: [], models: ['audio-model'] }
+  ];
+  const settings = Object.assign({
+    ProvidersJson: JSON.stringify(providers),
+    MainProviderId: 'p1', Model: 'main-model',
+    AudioProviderId: 'p3', AudioModel: 'audio-model',
+    TranscriptionProviderId: 'p2', TranscriptionModel: 'asr-model',
+    CustomTranscription: true, AudioMode: false, SpokenReplies: false, MaxToolCalls: 0
+  }, overrides);
+  const harness = createBundleHarness({ llm_thing_settings: JSON.stringify(settings) });
+  const pebble = harness.pebble;
+  const send = payload => pebble.emit('appmessage', { payload: { RequestId: 913, ...payload } });
+  pebble.emit('ready');
+  send({ AudioStart: 1 });
+  pebble.emit('audiostreamstart', { sampleRate: 16000, format: 'pcm16le' });
+  const samples = new Int16Array(4000);
+  for (let i = 0; i < samples.length; i++) samples[i] = 12000 * Math.sin(i / 8);
+  pebble.emit('audiostream', { data: samples.buffer });
+  return { ...harness, send, samples, settings };
+}
+
+test('Custom Transcription records audio, uses its chosen provider, then calls the normal model', () => {
+  const harness = customTranscriptionHarness();
+  assert.ok(harness.pebble.messages.some(m => m.AudioReady && m.RequestId === 913));
+  harness.send({ AudioSubmit: 1 });
+  harness.pebble.emit('audiostreamstop', {});
+  const transcribe = FakeXMLHttpRequest.last();
+  assert.equal(transcribe.url, 'https://asr.invalid/v1/audio/transcriptions');
+  assert.equal(transcribe.headers.Authorization, 'Bearer asr-key');
+  assert.equal(transcribe.headers['X-ASR'], 'two');
+  assert.equal(transcribe.headers['X-Main'], undefined);
+  const multipart = Buffer.from(transcribe.body).toString('latin1');
+  assert.match(multipart, /name="model"\r\n\r\nasr-model\r\n/);
+  assert.match(multipart, /name="file"; filename="speech\.wav"/);
+  transcribe.respond(200, { text: 'What is the time?' });
+
+  const chat = FakeXMLHttpRequest.last();
+  assert.notEqual(chat, transcribe);
+  assert.equal(chat.url, 'https://main.invalid/v1/chat/completions');
+  assert.equal(chat.headers.Authorization, 'Bearer main-key');
+  assert.equal(chat.headers['X-Main'], 'one');
+  assert.equal(chat.headers['X-ASR'], undefined);
+  const body = JSON.parse(chat.body);
+  assert.equal(body.model, 'main-model');
+  assert.equal(body.messages.at(-1).content, 'What is the time?');
+  assert.ok(!JSON.stringify(body).includes('input_audio'));
+  assert.equal(chat.url.indexOf('voice.invalid'), -1);
+
+  chat.respond(200, { choices: [{ message: { content: 'Normal answer' } }] });
+  assert.ok(harness.pebble.messages.some(m => m.ResponseDone && m.RequestId === 913 && !m.AudioReply));
+  assert.ok(harness.pebble.messages.some(m => m.ResponseChunk === 'Normal answer'));
+});
+
+test('Custom Transcription failure reports an error without calling the normal model', () => {
+  const harness = customTranscriptionHarness();
+  harness.send({ AudioSubmit: 1 });
+  harness.pebble.emit('audiostreamstop', {});
+  const transcribe = FakeXMLHttpRequest.last();
+  assert.equal(transcribe.url, 'https://asr.invalid/v1/audio/transcriptions');
+  transcribe.respond(500, 'failed');
+  assert.equal(FakeXMLHttpRequest.instances.length, 1);
+  assert.ok(harness.pebble.messages.some(m => m.ResponseError && /Transcription failed/.test(m.ResponseError)));
+});
+
+test('Direct Audio takes precedence when Custom Transcription is also enabled', () => {
+  const harness = customTranscriptionHarness({ AudioMode: true });
+  harness.send({ AudioSubmit: 1 });
+  harness.pebble.emit('audiostreamstop', {});
+  const transcribe = FakeXMLHttpRequest.last();
+  assert.equal(transcribe.url, 'https://voice.invalid/v1/audio/transcriptions');
+  assert.equal(transcribe.headers.Authorization, 'Bearer voice-key');
+  transcribe.respond(200, { text: 'Spoken' });
+  const chat = FakeXMLHttpRequest.last();
+  assert.equal(chat.url, 'https://voice.invalid/v1/chat/completions');
+  assert.equal(JSON.parse(chat.body).model, 'audio-model');
+  assert.ok(JSON.parse(chat.body).messages.at(-1).content[0].input_audio);
+});
+
+test('Custom Text-to-Speech speaks custom-transcribed voice replies and appends its prompt', () => {
+  const providers = [
+    { id: 'main', name: 'Main', endpoint: 'https://main.invalid/v1', apiKey: 'main-key',
+      headers: [{ name: 'X-Main', value: 'one' }], models: ['main-model'] },
+    { id: 'asr', name: 'ASR', endpoint: 'https://asr.invalid/v1', apiKey: 'asr-key',
+      headers: [{ name: 'X-ASR', value: 'two' }], models: ['asr-model'] },
+    { id: 'tts', name: 'TTS', endpoint: 'https://tts.invalid/v1', apiKey: 'tts-key',
+      headers: [{ name: 'X-TTS', value: 'three' }], models: ['tts-model'] }
+  ];
+  const harness = createBundleHarness({ llm_thing_settings: JSON.stringify({
+    ProvidersJson: JSON.stringify(providers),
+    MainProviderId: 'main', Model: 'main-model',
+    TranscriptionProviderId: 'asr', TranscriptionModel: 'asr-model',
+    TtsProviderId: 'tts', TtsModel: 'tts-model',
+    CustomTranscription: true, CustomTts: true, AudioMode: false, SpokenReplies: false,
+    ConfirmPlayback: true, AudioVoice: 'female', TtsPrompt: 'Keep it short and spoken.',
+    PlaybackVolume: 75, MaxToolCalls: 0
+  }) });
+  const pebble = harness.pebble;
+  pebble.emit('ready');
+  startRecording(pebble, 700, new Int16Array(4000));
+  pebble.emit('appmessage', { payload: { RequestId: 700, AudioSubmit: 1 } });
+  pebble.emit('audiostreamstop', {});
+  const transcribe = FakeXMLHttpRequest.last();
+  assert.equal(transcribe.url, 'https://asr.invalid/v1/audio/transcriptions');
+  transcribe.respond(200, { text: 'Hello there' });
+  const chat = FakeXMLHttpRequest.last();
+  assert.equal(chat.url, 'https://main.invalid/v1/chat/completions');
+  const chatBody = JSON.parse(chat.body);
+  assert.match(chatBody.messages[0].content, /Keep it short and spoken\./);
+  assert.equal(chatBody.messages.at(-1).content, 'Hello there');
+  chat.respond(200, { choices: [{ message: { content: 'Spoken reply' } }] });
+  const speech = FakeXMLHttpRequest.last();
+  assert.notEqual(speech, chat);
+  assert.equal(speech.url, 'https://tts.invalid/v1/audio/speech');
+  assert.equal(speech.headers.Authorization, 'Bearer tts-key');
+  assert.equal(speech.headers['X-TTS'], 'three');
+  assert.equal(speech.headers['X-Main'], undefined);
+  assert.equal(speech.responseType, 'arraybuffer');
+  assert.deepEqual(JSON.parse(speech.body), {
+    model: 'tts-model', input: 'Spoken reply', response_format: 'wav', voice: 'female'
+  });
+  assert.ok(pebble.messages.some(m => m.ResponseChunk === 'Spoken reply'),
+    'text arrives before custom speech synthesis settles');
+  const done = pebble.messages.find(m => m.ResponseDone && m.RequestId === 700);
+  assert.ok(done, 'ResponseDone arrives before custom speech synthesis settles');
+  assert.equal(done.AudioReply, undefined);
+  assert.equal(standaloneAudioReplies(pebble, 700).length, 0);
+  pebble.emit('appmessage', { payload: { RequestId: 700, AudioOffset: 0 } });
+  assert.ok(!pebble.messages.some(m => m.AudioBytes), 'audio is unavailable before custom synthesis succeeds');
+  speech.respond(200, testWav(2400, 24000), { 'content-type': 'audio/wav' });
+  const replies = standaloneAudioReplies(pebble, 700);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].RequestId, 700);
+  assert.equal(replies[0].AudioReply, 400);
+  assert.equal(replies[0].ConfirmPlayback, 1);
+  assert.equal(replies[0].PlaybackVolume, 75);
+  assert.equal(done.AudioReply, undefined);
+  pebble.emit('appmessage', { payload: { RequestId: 700, AudioOffset: 0 } });
+  assert.equal(pebble.messages.at(-1).AudioBytes.length, 400);
+});
+
+test('Custom Text-to-Speech speaks typed text replies and still sends text if speech fails', () => {
+  const providers = [
+    { id: 'main', name: 'Main', endpoint: 'https://main.invalid/v1', apiKey: 'main-key',
+      headers: [], models: ['main-model'] },
+    { id: 'tts', name: 'TTS', endpoint: 'https://tts.invalid/v1', apiKey: 'tts-key',
+      headers: [], models: ['tts-model'] }
+  ];
+  const harness = createBundleHarness({ llm_thing_settings: JSON.stringify({
+    ProvidersJson: JSON.stringify(providers), MainProviderId: 'main', Model: 'main-model',
+    TtsProviderId: 'tts', TtsModel: 'tts-model', CustomTts: true, MaxToolCalls: 0
+  }) });
+  harness.pebble.emit('ready');
+  harness.pebble.emit('appmessage', { payload: { RequestId: 701, RequestText: 'Question' } });
+  const chat = FakeXMLHttpRequest.last();
+  assert.equal(chat.url, 'https://main.invalid/v1/chat/completions');
+  assert.equal(JSON.parse(chat.body).messages[0].content.indexOf('Custom speech'), -1);
+  chat.respond(200, { choices: [{ message: { content: 'Typed reply' } }] });
+  const speech = FakeXMLHttpRequest.last();
+  assert.equal(speech.url, 'https://tts.invalid/v1/audio/speech');
+  assert.deepEqual(JSON.parse(speech.body), {
+    model: 'tts-model', input: 'Typed reply', response_format: 'wav'
+  });
+  assert.ok(harness.pebble.messages.some(m => m.ResponseChunk === 'Typed reply'),
+    'text arrives before custom speech synthesis settles');
+  const done = harness.pebble.messages.find(m => m.ResponseDone && m.RequestId === 701);
+  assert.ok(done, 'ResponseDone arrives before custom speech synthesis settles');
+  assert.equal(done.AudioReply, undefined);
+  assert.equal(standaloneAudioReplies(harness.pebble, 701).length, 0);
+  harness.pebble.emit('appmessage', { payload: { RequestId: 701, AudioOffset: 0 } });
+  assert.ok(!harness.pebble.messages.some(m => m.AudioBytes), 'audio is unavailable before synthesis settles');
+  speech.respond(500, 'failed');
+  assert.equal(done.AudioReply, undefined);
+  assert.equal(harness.pebble.messages.filter(m => m.AudioReply !== undefined && Number(m.RequestId) === 701).length, 0,
+    'failed custom speech sends no standalone AudioReply');
+  harness.pebble.emit('appmessage', { payload: { RequestId: 701, AudioOffset: 0 } });
+  assert.ok(!harness.pebble.messages.some(m => m.AudioBytes), 'failed custom speech sends no audio bytes');
+});
+
+test('canceling pending speech synthesis suppresses standalone AudioReply and audio bytes', () => {
+  const runs = [
+    {
+      name: 'custom-tts',
+      requestId: 703,
+      speechUrl: 'https://tts.invalid/v1/audio/speech',
+      start() {
+        const harness = customTtsHarness();
+        harness.pebble.emit('appmessage', { payload: { RequestId: 703, RequestText: 'Question' } });
+        return {
+          pebble: harness.pebble,
+          send: payload => harness.pebble.emit('appmessage', { payload }),
+          chat: FakeXMLHttpRequest.last(),
+          requestId: 703
+        };
+      }
+    },
+    {
+      name: 'spoken-replies',
+      requestId: 913,
+      speechUrl: 'https://voice.invalid/v1/audio/speech',
+      start() {
+        const harness = audioHarness({ AudioVoice: '', MaxToolCalls: 0, PlaybackVolume: 75 });
+        const chat = submitRecording(harness, 'Question');
+        return {
+          pebble: harness.pebble,
+          send: harness.send,
+          chat: chat,
+          requestId: 913
+        };
+      }
+    }
+  ];
+
+  for (const run of runs) {
+    const started = run.start();
+    started.chat.respond(200, { choices: [{ message: { content: 'Answer' } }] });
+    const speech = FakeXMLHttpRequest.last();
+    assert.notEqual(speech, started.chat);
+    assert.equal(speech.url, run.speechUrl);
+    const done = started.pebble.messages.find(m =>
+      m.ResponseDone && Number(m.RequestId) === run.requestId);
+    assert.ok(done, run.name + ' delivers text before speech synthesis settles');
+    assert.equal(done.AudioReply, undefined);
+    assert.equal(standaloneAudioReplies(started.pebble, run.requestId).length, 0);
+    started.send({ RequestId: run.requestId, RequestCancel: 1 });
+    assert.equal(speech.aborted, true, run.name + ' cancellation aborts pending speech synthesis');
+    speech.respond(200, testWav(2400, 24000), { 'content-type': 'audio/wav' });
+    assert.equal(started.pebble.messages.filter(m =>
+      m.AudioReply !== undefined && Number(m.RequestId) === run.requestId).length, 0,
+    run.name + ' late speech success after cancel sends no AudioReply');
+    started.send({ RequestId: run.requestId, AudioOffset: 0 });
+    assert.ok(!started.pebble.messages.some(m =>
+      m.AudioBytes && Number(m.RequestId) === run.requestId),
+    run.name + ' late speech success after cancel sends no audio bytes');
+  }
+});
+
+test('stale speech synthesis success does not attach AudioReply to a newer request', () => {
+  const runs = [
+    {
+      name: 'custom-tts',
+      oldId: 704,
+      newId: 705,
+      speechUrl: 'https://tts.invalid/v1/audio/speech',
+      start() {
+        const harness = customTtsHarness();
+        harness.pebble.emit('appmessage', { payload: { RequestId: 704, RequestText: 'Old' } });
+        return {
+          pebble: harness.pebble,
+          send: payload => harness.pebble.emit('appmessage', { payload }),
+          chat: FakeXMLHttpRequest.last()
+        };
+      },
+      startNew(started) {
+        started.pebble.emit('appmessage', { payload: { RequestId: 705, RequestText: 'New' } });
+        return { chat: FakeXMLHttpRequest.last(), requestId: 705 };
+      }
+    },
+    {
+      name: 'spoken-replies',
+      oldId: 913,
+      newId: 914,
+      speechUrl: 'https://voice.invalid/v1/audio/speech',
+      start() {
+        const harness = audioHarness({ AudioVoice: '', MaxToolCalls: 0, PlaybackVolume: 75 });
+        const chat = submitRecording(harness, 'Old');
+        return {
+          pebble: harness.pebble,
+          send: harness.send,
+          chat: chat
+        };
+      },
+      startNew(started) {
+        startRecording(started.pebble, 914, new Int16Array(4000));
+        started.pebble.emit('appmessage', { payload: { RequestId: 914, AudioSubmit: 1 } });
+        started.pebble.emit('audiostreamstop', {});
+        const chat = acceptTranscription('New');
+        return { chat: chat, requestId: 914 };
+      }
+    }
+  ];
+
+  for (const run of runs) {
+    const started = run.start();
+    started.chat.respond(200, { choices: [{ message: { content: 'Old answer' } }] });
+    const oldSpeech = FakeXMLHttpRequest.last();
+    assert.equal(oldSpeech.url, run.speechUrl);
+    const oldDone = started.pebble.messages.find(m =>
+      m.ResponseDone && Number(m.RequestId) === run.oldId);
+    assert.ok(oldDone, run.name + ' delivers old text before speech synthesis settles');
+    assert.equal(oldDone.AudioReply, undefined);
+    assert.equal(standaloneAudioReplies(started.pebble, run.oldId).length, 0);
+    const next = run.startNew(started);
+    assert.notEqual(next.chat, oldSpeech);
+    assert.equal(oldSpeech.aborted, true, run.name + ' newer request aborts stale speech synthesis');
+    next.chat.respond(200, { choices: [{ message: { content: 'New answer' } }] });
+    const newSpeech = FakeXMLHttpRequest.last();
+    assert.notEqual(newSpeech, next.chat);
+    assert.equal(newSpeech.url, run.speechUrl);
+    const newDone = started.pebble.messages.find(m =>
+      m.ResponseDone && Number(m.RequestId) === next.requestId);
+    assert.ok(newDone, run.name + ' delivers new text before speech synthesis settles');
+    assert.equal(newDone.AudioReply, undefined);
+    oldSpeech.respond(200, testWav(2400, 24000), { 'content-type': 'audio/wav' });
+    assert.equal(started.pebble.messages.filter(m =>
+      m.AudioReply !== undefined && Number(m.RequestId) === run.oldId).length, 0,
+    run.name + ' stale speech success sends no AudioReply');
+    started.send({ RequestId: run.oldId, AudioOffset: 0 });
+    assert.ok(!started.pebble.messages.some(m =>
+      m.AudioBytes && Number(m.RequestId) === run.oldId),
+    run.name + ' stale speech success sends no audio bytes');
+    newSpeech.respond(200, testWav(2400, 24000), { 'content-type': 'audio/wav' });
+    const replies = standaloneAudioReplies(started.pebble, next.requestId);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].RequestId, next.requestId);
+    assert.equal(replies[0].AudioReply, 400);
+    assert.equal(replies[0].ConfirmPlayback, 1);
+    assert.equal(replies[0].PlaybackVolume, 75);
+    assert.equal(started.pebble.messages.filter(m =>
+      m.AudioReply !== undefined && Number(m.RequestId) === run.oldId).length, 0,
+    run.name + ' old request still has no AudioReply');
+  }
+});
+
+test('Direct Audio reports whether Cloudflare Access or the provider rejected credentials', () => {
+  const first = audioHarness({ MaxToolCalls: 0 });
+  const chat = submitRecording(first, 'transcript');
+  chat.respond(401, '<html><title>Error - Cloudflare Access</title><body>secret-token</body></html>',
+    { 'cf-access-domain': 'llm.example.invalid' });
+  let error = first.pebble.messages.find(m => m.ResponseError);
+  assert.match(error.ResponseError, /Cloudflare Access rejected/);
+  assert.doesNotMatch(error.ResponseError, /secret-token/);
+
+  const second = audioHarness({ MaxToolCalls: 0 });
+  const secondChat = submitRecording(second, 'transcript');
+  secondChat.respond(401, {
+    src: 'llama-swap', error: { message: 'unauthorized: invalid or missing API key' }
+  });
+  error = second.pebble.messages.find(m => m.ResponseError);
+  assert.match(error.ResponseError, /Provider rejected API Key/);
+  assert.doesNotMatch(error.ResponseError, /llama-swap/);
+});
+
+test('Spoken replies require Direct Audio and apply the global confirmation preference', () => {
+  const regular = createBundleHarness({
+    llm_thing_settings: JSON.stringify({
+      Endpoint: 'https://normal.invalid/v1/chat/completions', ApiKey: 'test', MaxToolCalls: 0,
+      SpokenReplies: true, ConfirmPlayback: true
+    })
+  });
+  regular.pebble.emit('ready');
+  regular.pebble.emit('appmessage', { payload: { RequestId: 786, RequestText: 'Hi' } });
+  const regularRequest = FakeXMLHttpRequest.last();
+  assert.equal(JSON.parse(regularRequest.body).modalities, undefined);
+  regularRequest.respond(200, { choices: [{ message: { content: 'Hello', audio: {
+    data: Buffer.alloc(4800).toString('base64'), format: 'pcm16'
+  } } }] });
+  let done = regular.pebble.messages.find(m => m.ResponseDone && m.RequestId === 786);
+  assert.equal(done.AudioReply, undefined);
+
+  for (const confirm of [false, true]) {
+    const harness = audioHarness({ ConfirmPlayback: confirm, MaxToolCalls: 0 });
+    const chat = submitRecording(harness, 'Hi');
+    chat.respond(200, { choices: [{ message: { audio: {
+      data: Buffer.alloc(4800).toString('base64'), format: 'pcm16', transcript: 'Hello'
+    } } }] });
+    done = harness.pebble.messages.find(m => m.ResponseDone);
+    assert.equal(done.AudioReply, 400);
+    assert.equal(done.ConfirmPlayback, Number(confirm));
+    assert.equal(standaloneAudioReplies(harness.pebble, 913).length, 0,
+      'inline audio stays bundled with ResponseDone');
+    assert.ok(!harness.pebble.messages.some(m => m.AudioBytes));
+  }
+});
+
 function streamHarness() {
   var pebble = createBundleHarness({
     llm_thing_settings: JSON.stringify({
@@ -385,10 +1085,297 @@ test('incomplete stream falls back once to a buffered response', function() {
   assert.equal(pebble.messages.at(-1).ResponseDone, 1);
 });
 
-test('Clay storage failure leaves active settings intact and notifies the watch', function() {
+test('bundled settings page matches the manifest and contains only static assets', function() {
+  const info = require('../../build/appinfo.json');
+  const config = require('../../package.json').pebble.configPage;
+  assert.equal(info.configPage, config);
+  const html = fs.readFileSync(path.join(root, config), 'utf8');
+  assert.equal(html, require('../../scripts/build-config')());
+  assert.doesNotMatch(html, /<script[^>]+src=|<link[^>]*stylesheet/i);
+  assert.doesNotMatch(fs.readFileSync(path.join(root, 'build/pebble-js-app.js'), 'utf8'), /@rebble\/clay/);
+});
+
+test('settings page waits for PKJS, loads the draft once and keeps provider secrets out of the DOM', async function() {
+  const { JSDOM } = require('jsdom');
+  const plugin = '12345678-1234-4234-8234-123456789abc';
+  const actions = [{ plugin, action: 'lock', confirm: true }];
+  const sources = [{ plugin, category: 'weather', item: 'home' }];
+  const { pebble, localStorage } = createBundleHarness({
+    llm_thing_settings: JSON.stringify({
+      Endpoint: 'https://example.invalid/v1', ApiKey: 'never-display-this-key', Model: 'custom-model',
+      PluginActionsJson: JSON.stringify(actions), PluginSourcesJson: JSON.stringify(sources),
+      McpServersJson: JSON.stringify([{ label: 'Home', url: 'https://home.invalid/mcp', enabled: false,
+        authorization: 'never-display-this-token', headers: [{ name: 'X-Auth', value: 'never-display-this-header' }] }]),
+      SystemPrompt: 'Answer briefly.\nUse $DATETIME. </textarea><script>window.injected=true;</script>'
+    })
+  });
+  const calls = [];
+  const listeners = [];
+  const dom = new JSDOM(fs.readFileSync(path.join(root, 'config.html'), 'utf8'), {
+    runScripts: 'dangerously',
+    beforeParse(window) {
+      window.Pebble = {
+        readyTargets: () => [],
+        addEventListener(name, listener) { if (name === 'ready') listeners.push(listener); },
+        sendMessage(target, data) {
+          assert.equal(target, 'pkjs');
+          calls.push(data.type);
+          return Promise.resolve(configRequest(pebble, data));
+        }
+      };
+    }
+  });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(listeners.length);
+    assert.equal(dom.window.document.querySelector('#main-form').hidden, true);
+    listeners.forEach(listener => listener({ target: 'plugin' }));
+    assert.deepEqual(calls, []);
+    listeners.forEach(listener => listener({ target: 'pkjs' }));
+    await new Promise(resolve => setImmediate(resolve));
+    const doc = dom.window.document;
+    assert.deepEqual(calls, ['load']);
+    assert.equal(doc.querySelector('#main-form').hidden, false);
+    assert.equal(dom.window.injected, undefined);
+    assert.doesNotMatch(doc.body.innerHTML, /never-display-this/);
+    assert.ok(Array.from(doc.querySelectorAll('textarea')).some(el => el.value.includes('Use $DATETIME.')));
+    assert.ok(Array.from(doc.querySelectorAll('option')).some(el => el.textContent.includes('custom-model')));
+    assert.ok(Array.from(doc.querySelectorAll('input[type=password]')).every(el => el.value === ''));
+    assert.equal(FakeXMLHttpRequest.instances.length, 0);
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const toggle = key => doc.querySelector(`[data-message-key="${key}"]`);
+    const audio = ['AudioMode', 'SpokenReplies', 'CustomTranscription', 'CustomTts'];
+    const modes = () => audio.filter(key => toggle(key).checked);
+    assert.deepEqual(modes(), []);
+    toggle('CustomTranscription').click();
+    toggle('CustomTts').click();
+    assert.deepEqual(modes(), ['CustomTranscription', 'CustomTts']);
+    toggle('AudioMode').click();
+    assert.deepEqual(modes(), ['AudioMode']);
+    toggle('SpokenReplies').click();
+    assert.deepEqual(modes(), ['AudioMode', 'SpokenReplies']);
+    toggle('AudioMode').click();
+    assert.deepEqual(modes(), []);
+    doc.querySelector('[data-preview-watch]').click();
+    await tick();
+    assert.equal(pebble.messages.at(-1).SettingsPreview, 1);
+    doc.querySelector('[data-plugin-refresh]').click();
+    await tick();
+    doc.querySelector('#save-settings').click();
+    await tick();
+    assert.deepEqual(calls, ['load', 'preview', 'catalogue', 'save']);
+    assert.match(doc.querySelector('#save-status').textContent, /settings saved/i);
+    const stored = JSON.parse(localStorage.getItem('llm_thing_settings'));
+    assert.equal(stored.ApiKey, 'never-display-this-key');
+    assert.equal(stored.Model, 'custom-model');
+    assert.deepEqual(JSON.parse(stored.PluginActionsJson), actions);
+    assert.deepEqual(JSON.parse(stored.PluginSourcesJson), sources);
+    const server = JSON.parse(stored.McpServersJson)[0];
+    assert.equal(server.authorization, 'never-display-this-token');
+    assert.equal(server.headers[0].value, 'never-display-this-header');
+    assert.match(stored.SystemPrompt, /Use \$DATETIME\./);
+    assert.equal(pebble.messages.at(-1).SettingsPreview, undefined);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('upgrading from only Clay restores the provider and preferences across phone restarts', function() {
+  const legacy = JSON.stringify({
+    Endpoint: 'https://old.invalid/v1', ApiKey: 'old-secret', Model: 'old-model',
+    FontSize: 28, SystemPrompt: 'Use short sentences.', ShowThinking: true,
+    ConfigAction: 'delete_saved_chats', MemoriesJson: '[]'
+  });
+  const { pebble, localStorage } = createBundleHarness({ 'clay-settings': legacy });
+  pebble.emit('ready');
+  assert.equal(pebble.messages[0].FontSize, 28);
+  const draft = configRequest(pebble, { type: 'load' }).settings;
+  assert.equal(draft.Model, 'old-model');
+  assert.equal(draft.SystemPrompt, 'Use short sentences.');
+  assert.equal(draft.ShowThinking, true);
+  assert.equal(JSON.parse(draft.ProvidersJson)[0].hasApiKey, true);
+  assert.doesNotMatch(JSON.stringify(draft), /old-secret/);
+  const saved = JSON.parse(localStorage.getItem('llm_thing_settings'));
+  assert.equal(saved.ApiKey, 'old-secret');
+  assert.equal(saved.ConfigAction, undefined);
+  assert.equal(saved.MemoriesJson, undefined);
+  const restarted = createBundleHarness({ llm_thing_settings: JSON.stringify(saved) });
+  assert.equal(configRequest(restarted.pebble, { type: 'load' }).settings.MainProviderId, draft.MainProviderId);
+});
+
+test('configmessage migrates legacy credentials and uses them only for phone requests', function() {
+  const stored = JSON.stringify({
+    Endpoint: 'https://main.invalid/v1', ApiKey: 'private-fixture', Model: 'first',
+    ProviderHeadersJson: JSON.stringify([{ name: 'X-Fixture', value: 'fixture-header' }])
+  });
+  const { pebble, localStorage } = createBundleHarness({ llm_thing_settings: stored, 'clay-settings': stored });
+  const loaded = configRequest(pebble, { type: 'load' });
+  assert.equal(loaded.ok, true);
+  assert.doesNotMatch(JSON.stringify(loaded), /private-fixture|fixture-header/);
+  const providers = JSON.parse(loaded.settings.ProvidersJson);
+  assert.equal(providers[0].hasApiKey, true);
+  const replies = [];
+  pebble.emit('configmessage', { data: { type: 'models', provider: providers[0] }, respond: r => replies.push(r) });
+  const request = FakeXMLHttpRequest.last();
+  assert.equal(request.url, 'https://main.invalid/v1/models');
+  assert.equal(request.headers.Authorization, 'Bearer private-fixture');
+  assert.equal(request.headers['X-Fixture'], 'fixture-header');
+  request.respond(200, { data: [{ id: 'next' }] });
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].models[0], 'next');
+  assert.equal(localStorage.getItem('llm_thing_settings'), stored);
+  providers[0].models = replies[0].models;
+  const saved = configRequest(pebble, { type: 'save', settings: {
+    ...loaded.settings, ProvidersJson: JSON.stringify(providers), Model: 'next'
+  } });
+  assert.equal(saved.ok, true);
+  assert.doesNotMatch(JSON.stringify(saved), /private-fixture|fixture-header/);
+  const actual = JSON.parse(localStorage.getItem('llm_thing_settings'));
+  assert.equal(actual.Model, 'next');
+  assert.equal(actual.ApiKey, 'private-fixture');
+  assert.equal(JSON.parse(actual.ProvidersJson)[0].headers[0].value, 'fixture-header');
+  assert.equal(localStorage.getItem('clay-settings'), null);
+});
+
+test('preview sends only display fields and buzz and never writes saved settings', function() {
+  const { pebble, localStorage } = createBundleHarness();
+  configRequest(pebble, { type: 'load' });
+  const preview = configRequest(pebble, { type: 'preview', settings: {
+    TextColor: 0x55aa00, FontSize: 24, BuzzStrength: 3, AudioMode: true, ApiKey: 'secret'
+  } });
+  assert.equal(preview.ok, true);
+  assert.deepEqual({ ...pebble.messages.at(-1) }, {
+    SettingsPreview: 1, TextColor: 0x55aa00, FontSize: 24, BuzzStrength: 3,
+    BackgroundColor: 0xffffff, PromptBackgroundColor: 0xaaaaaa, BoldTextColor: 0
+  });
+  assert.equal(configRequest(pebble, { type: 'restorePreview' }).ok, true);
+  assert.deepEqual({ ...pebble.messages.at(-1) }, { SettingsPreview: 0 });
+  assert.equal(localStorage.getItem('llm_thing_settings'), null);
+});
+
+test('failed watch preview returns one error without an optimistic acknowledgement', function() {
+  const timers = createManualTimers();
+  const { pebble } = createBundleHarness({}, true, { timers });
+  configRequest(pebble, { type: 'load' });
+  const replies = [];
+  pebble.emit('configmessage', {
+    data: { type: 'preview', settings: { FontSize: 14 } }, respond: r => replies.push(r)
+  });
+  assert.equal(replies.length, 0);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    pebble.flushNextSend({ error: 'offline' });
+    if (attempt < 2) assert.ok(timers.runDelay(timers.activeDelays()[0]));
+  }
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].ok, false);
+  assert.match(replies[0].error, /watch/);
+});
+
+test('draft endpoint changes cannot forward a stored key to another provider', function() {
+  const { pebble } = createBundleHarness({
+    llm_thing_settings: JSON.stringify({ Endpoint: 'https://main.invalid/v1', ApiKey: 'private-fixture' })
+  });
+  const opened = configRequest(pebble, { type: 'load' });
+  const provider = JSON.parse(opened.settings.ProvidersJson)[0];
+  provider.endpoint = 'https://other.invalid/v1';
+  const result = configRequest(pebble, { type: 'testProvider', provider });
+  assert.equal(result.ok, false);
+  assert.doesNotMatch(JSON.stringify(result), /private-fixture/);
+  assert.equal(FakeXMLHttpRequest.instances.length, 0);
+});
+
+test('invalid experimental selections and insecure enabled MCP servers leave settings intact', function() {
+  const stored = JSON.stringify({ Endpoint: 'https://main.invalid/v1', Model: 'first' });
+  const { pebble, localStorage } = createBundleHarness({ llm_thing_settings: stored });
+  for (const updates of [
+    { CustomTts: true, TtsModel: 'voice', TtsProviderId: 'missing' },
+    { CustomTranscription: true, TranscriptionModel: 'asr', TranscriptionProviderId: 'missing' },
+    { AudioMode: true, AudioModel: 'audio', AudioProviderId: 'missing' },
+    { McpServersJson: JSON.stringify([{ enabled: true, url: 'http://remote.invalid/mcp' }]) }
+  ]) {
+    const reply = saveDraft(pebble, updates);
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /model|HTTPS/i);
+    assert.equal(localStorage.getItem('llm_thing_settings'), stored);
+  }
+  assert.equal(FakeXMLHttpRequest.instances.length, 0);
+});
+
+test('configmessage backup round trip leaves providers and memories in place', function() {
+  const { pebble, localStorage } = createBundleHarness({
+    llm_thing_settings: JSON.stringify({
+      Endpoint: 'https://main.invalid/v1', ApiKey: 'private-fixture',
+      McpServersJson: JSON.stringify([{ label: 'Home', url: 'https://home.invalid/mcp',
+        authorization: 'hidden-auth', headers: [{ name: 'X-Home', value: 'hidden-header' }] }])
+    })
+  });
+  const draft = configRequest(pebble, { type: 'load' }).settings;
+  assert.doesNotMatch(JSON.stringify(draft), /private-fixture|hidden-auth|hidden-header/);
+  const result = configRequest(pebble, { type: 'export', settings: { ...draft, FontSize: 28 } });
+  assert.equal(result.ok, true);
+  assert.doesNotMatch(JSON.stringify(result.backup), /private-fixture|hidden-auth|hidden-header|MemoriesJson|ProvidersJson/);
+  const imported = configRequest(pebble, { type: 'import', backup: result.backup, settings: draft });
+  assert.equal(imported.ok, true);
+  assert.equal(Number(imported.settings.FontSize), 28);
+  assert.equal(imported.settings.ProvidersJson, draft.ProvidersJson);
+  assert.equal(imported.settings.MemoriesJson, draft.MemoriesJson);
+  assert.equal(configRequest(pebble, { type: 'save', settings: imported.settings }).ok, true);
+  const stored = JSON.parse(localStorage.getItem('llm_thing_settings'));
+  assert.equal(stored.ApiKey, 'private-fixture');
+  assert.equal(JSON.parse(stored.McpServersJson)[0].authorization, 'hidden-auth');
+  assert.equal(JSON.parse(stored.McpServersJson)[0].headers[0].value, 'hidden-header');
+});
+
+test('a settings save preserves phone-side notes created while the page was open', function() {
+  const { pebble, localStorage } = createBundleHarness();
+  const { settings } = configRequest(pebble, { type: 'load' });
+  const note = { id: 'a', text: 'new note', createdAt: 1, updatedAt: 1 };
+  const key = 'llm_thing_memories_v1';
+  localStorage.setItem(key, JSON.stringify({ version: 1, memories: [note] }));
+  const saved = configRequest(pebble, { type: 'save', settings });
+  assert.equal(saved.ok, true);
+  assert.deepEqual(JSON.parse(saved.settings.MemoriesJson), [note]);
+  const changed = { ...note, text: 'edited' };
+  const update = configRequest(pebble, { type: 'save', settings: {
+    ...saved.settings, MemoriesJson: JSON.stringify([changed])
+  } });
+  assert.equal(update.ok, true);
+  assert.deepEqual(JSON.parse(localStorage.getItem(key)).memories, [changed]);
+  assert.equal(JSON.parse(localStorage.getItem('llm_thing_settings')).MemoriesJson, undefined);
+});
+
+test('unknown config commands and malformed saves cannot trigger chat deletion', function() {
+  const chats = JSON.stringify({ chats: [{ id: 'chat', messages: [{ role: 'user', content: 'keep' }] }] });
+  const { pebble, localStorage } = createBundleHarness({ llm_thing_saved_chats_v1: chats });
+  configRequest(pebble, { type: 'load' });
+  assert.equal(configRequest(pebble, { type: 'bogus' }).ok, false);
+  assert.equal(configRequest(pebble, { type: 'save', settings: null }).ok, false);
+  assert.equal(localStorage.getItem('llm_thing_settings'), null);
+  assert.equal(localStorage.getItem('llm_thing_saved_chats_v1'), chats);
+  assert.equal(configRequest(pebble, { type: 'deleteChats' }).ok, true);
+  assert.doesNotMatch(localStorage.getItem('llm_thing_saved_chats_v1') || '', /keep/);
+  assert.equal(localStorage.getItem('llm_thing_settings'), null);
+});
+
+test('refreshing the plugin catalogue picks up changes without registering actions or subscriptions', function() {
+  const plugins = [];
+  const { pebble } = createBundleHarness({}, false, { plugins });
+  const result = configRequest(pebble, { type: 'load' });
+  assert.equal(result.actions.length, 0);
+  plugins.push(pluginAction('12345678-1234-4234-8234-123456789abc', 'set_light', {
+    type: 'object', properties: { value: { type: 'boolean' } }
+  }));
+  const fresh = configRequest(pebble, { type: 'catalogue' });
+  assert.equal(fresh.actions[0].action, 'set_light');
+  assert.equal(fresh.settings, undefined);
+  assert.equal(pebble.actionInvocations.length, 0);
+  assert.equal(pebble.pluginSubscriptions.length, 0);
+});
+
+test('Settings storage failure leaves active settings intact and notifies the watch', function() {
   var harness = createBundleHarness({ llm_thing_settings: '{"FontSize":18}' });
   harness.localStorage.failWrites = 1;
-  harness.pebble.emit('webviewclosed', { response: '{"FontSize":24}' });
+  assert.equal(saveDraft(harness.pebble, { FontSize: 24 }).ok, false);
   assert.match(harness.pebble.messages.at(-1).SettingsError, /not saved/);
   assert.equal(JSON.parse(harness.localStorage.getItem('llm_thing_settings')).FontSize, 18);
 });
@@ -416,48 +1403,54 @@ test('canceling a saved chat transfer stops the chain after the outstanding ACK'
   assert.equal(harness.pebble.messages[0].PastChatsReset, 1);
 });
 
-test('generated Clay page refreshes a Go base URL in place and saves the selected model', function() {
-  var JSDOM = require('jsdom').JSDOM;
-  var settings = { Endpoint: 'https://opencode.ai/zen/go/v1', ApiKey: 'fixture', MaxToolCalls: 0 };
-  var harness = createBundleHarness({ llm_thing_settings: JSON.stringify(settings) });
-  var pebble = harness.pebble;
-  pebble.emit('showConfiguration');
-  var dom = new JSDOM(decodeURIComponent(pebble.openedUrls[0].split(',').slice(1).join(',')), {
-    runScripts: 'dangerously',
-    beforeParse: function(window) { window.XMLHttpRequest = FakeXMLHttpRequest; }
-  });
-  try {
-    var doc = dom.window.document;
-    var submits = 0;
-    doc.querySelector('.component-submit button').addEventListener('click', function() { submits++; });
-    doc.querySelector('[data-model-load]').click();
-    assert.equal(submits, 0);
-    assert.equal(FakeXMLHttpRequest.last().url, settings.Endpoint + '/models');
-    FakeXMLHttpRequest.last().respond(200, { data: [{ id: 'fixture-chat' }] });
-    var select = doc.querySelector('[data-model-select]');
-    select.value = 'fixture-chat';
-    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-    settings.Model = doc.querySelector('.component-model-selector [data-manipulator-target]').value;
-    assert.equal(settings.Model, 'fixture-chat');
-    settings.ModelListJson = Array.from(doc.querySelectorAll('input')).find(function(input) {
-      return input.value === encodeURIComponent('["fixture-chat"]');
-    }).value;
-    pebble.emit('webviewclosed', { response: JSON.stringify(settings) });
-    assert.equal(FakeXMLHttpRequest.instances.length, 1);
-    assert.equal(JSON.parse(harness.localStorage.getItem('llm_thing_settings')).ModelListJson, undefined);
-    pebble.emit('showConfiguration');
-    assert.match(decodeURIComponent(pebble.openedUrls[1]), /1 cached model/);
-    pebble.emit('appmessage', { payload: { RequestId: 1, RequestText: 'Question' } });
-    assert.equal(FakeXMLHttpRequest.last().url, settings.Endpoint + '/chat/completions');
-    assert.equal(JSON.parse(FakeXMLHttpRequest.last().body).model, 'fixture-chat');
-  } finally { dom.window.close(); }
+test('saved provider selections route main and audio requests independently', function() {
+  const providers = [
+    { id: 'p1', name: 'Main', endpoint: 'https://main.invalid/v1', apiKey: 'main-key',
+      headers: [{ name: 'X-Main', value: 'one' }], models: ['main-model'] },
+    { id: 'p2', name: 'Voice', endpoint: 'https://voice.invalid/v1', apiKey: 'voice-key',
+      headers: [{ name: 'X-Voice', value: 'two' }], models: ['audio-model'] }
+  ];
+  const harness = createBundleHarness({ llm_thing_settings: JSON.stringify({
+    ProvidersJson: JSON.stringify(providers), MainProviderId: 'p1', AudioProviderId: 'p2',
+    Model: 'main-model', AudioModel: 'audio-model', AudioMode: true, SpokenReplies: false, MaxToolCalls: 0
+  }) });
+  const pebble = harness.pebble;
+  pebble.emit('ready');
+  pebble.emit('appmessage', { payload: { RequestId: 101, RequestText: 'Question' } });
+  let request = FakeXMLHttpRequest.last();
+  assert.equal(request.url, 'https://main.invalid/v1/chat/completions');
+  assert.equal(request.headers.Authorization, 'Bearer main-key');
+  assert.equal(request.headers['X-Main'], 'one');
+  assert.equal(request.headers['X-Voice'], undefined);
+  assert.equal(JSON.parse(request.body).model, 'main-model');
+  request.respond(200, { choices: [{ message: { content: 'Answer' } }] });
+  assert.ok(pebble.messages.some(message => message.ResponseDone && message.RequestId === 101));
+
+  const samples = new Int16Array(4000);
+  startRecording(pebble, 102, samples);
+  pebble.emit('appmessage', { payload: { RequestId: 102, AudioSubmit: 1 } });
+  pebble.emit('audiostreamstop', {});
+  request = FakeXMLHttpRequest.last();
+  assert.equal(request.url, 'https://voice.invalid/v1/audio/transcriptions');
+  assert.equal(request.headers.Authorization, 'Bearer voice-key');
+  assert.equal(request.headers['X-Voice'], 'two');
+  assert.equal(request.headers['X-Main'], undefined);
+  request.respond(200, { text: 'Voice question' });
+  request = FakeXMLHttpRequest.last();
+  assert.equal(request.url, 'https://voice.invalid/v1/chat/completions');
+  assert.equal(request.headers.Authorization, 'Bearer voice-key');
+  assert.equal(request.headers['X-Voice'], 'two');
+  assert.equal(request.headers['X-Main'], undefined);
+  assert.equal(JSON.parse(request.body).model, 'audio-model');
+  request.respond(200, { choices: [{ message: { content: 'Voice answer' } }] });
+  assert.ok(pebble.messages.some(message => message.ResponseDone && message.RequestId === 102 && !message.AudioReply));
 });
 
 test('built PebbleKit bundle loads and registers runtime handlers', function() {
   var harness = createBundleHarness();
   var pebble = harness.pebble;
 
-  ['ready', 'showConfiguration', 'webviewclosed', 'appmessage'].forEach(function(name) {
+  ['ready', 'configmessage', 'appmessage'].forEach(function(name) {
     assert.ok(pebble.listeners[name] && pebble.listeners[name].length > 0, name + ' listener missing');
   });
 
@@ -467,22 +1460,9 @@ test('built PebbleKit bundle loads and registers runtime handlers', function() {
   assert.equal(pebble.messages[0].TouchScrollEnabled, 1);
   assert.equal(pebble.messages[0].SpeakerFeedbackEnabled, 0);
 
-  pebble.emit('showConfiguration');
-  assert.equal(pebble.openedUrls.length, 1);
-  assert.match(pebble.openedUrls[0], /^data:text\/html/);
-  var configHtml = decodeURIComponent(pebble.openedUrls[0].split(',').slice(1).join(','));
-  var componentEnd = configHtml.indexOf('item.reloadModels = function');
-  var settingsIoMarker = configHtml.indexOf('item.buildExportSettings = buildExportSettings');
-  var firstScriptEnd = configHtml.indexOf('</script>');
-
-  assert.ok(componentEnd > 0, 'model selector source missing');
-  assert.ok(componentEnd < firstScriptEnd, 'model selector source escaped its script');
-  assert.match(configHtml, /Health Info/);
-
-  assert.ok(configHtml.indexOf('Settings Backup') !== -1, 'settings backup section missing');
-  assert.ok(configHtml.indexOf('component-settings-io') !== -1, 'settings backup component missing');
-  assert.ok(settingsIoMarker > 0, 'settings backup component source missing');
-  assert.ok(settingsIoMarker < firstScriptEnd, 'settings backup component source escaped its script');
+  assert.equal(pebble.listeners.showConfiguration, undefined);
+  assert.equal(pebble.openedUrls.length, 0);
+  assert.equal(configRequest(pebble, { type: 'load' }).ok, true);
 });
 
 test('foreground model discovery falls back while a warmed MCP server is still initializing', function() {
@@ -514,8 +1494,12 @@ test('foreground model discovery falls back while a warmed MCP server is still i
   assert.equal(JSON.parse(initializeRequest.body).method, 'initialize');
 
   pebble.emit('appmessage', { payload: { RequestId: 151, RequestText: 'What time is it?' } });
-  assert.deepEqual(timers.activeDelays(), [30000, 7500], 'background warm-up timeout and saved foreground deadline are active');
+  assert.deepEqual(timers.activeDelays(), [30000, 5000, 7500],
+    'background warm-up timeout, 5000ms AppMessage watchdog, and saved foreground discovery deadline are active');
   assert.equal(timers.activeDelays().indexOf(3000), -1, 'default foreground discovery timeout is not active');
+  flushManualSends(pebble);
+  assert.deepEqual(timers.activeDelays(), [30000, 7500],
+    'successful AppMessage delivery clears the 5000ms watchdog while discovery timers remain active');
   assert.equal(FakeXMLHttpRequest.instances.length, 1, 'provider waits for foreground discovery deadline');
   assert.equal(timers.runDelay(7500), true, 'saved foreground discovery deadline fires');
 
@@ -544,7 +1528,7 @@ test('foreground model discovery falls back while a warmed MCP server is still i
   }), 'final answer is delivered to watch');
 });
 
-test('built bundle supplies encoded plugin catalogue to plugin sources Clay component', function() {
+test('built bundle supplies plugin catalogue as data without opening a URL', function() {
   var plugin = {
     uuid: '12345678-1234-4234-8234-123456789abc',
     name: 'Weather <script>alert(1)</script>',
@@ -552,15 +1536,10 @@ test('built bundle supplies encoded plugin catalogue to plugin sources Clay comp
   };
   var harness = createBundleHarness({}, false, { plugins: [plugin] });
   var pebble = harness.pebble;
-  var html;
-
-  pebble.emit('showConfiguration');
-  html = decodeURIComponent(pebble.openedUrls[0].split(',').slice(1).join(','));
-
-  assert.match(html, /plugin_sources/);
-  assert.match(html, /catalogueEncoded/);
-  assert.ok(html.indexOf(plugin.uuid) !== -1, 'plugin catalogue reaches generated settings');
-  assert.equal(html.indexOf('<script>alert(1)</script>'), -1, 'plugin name is not injected as executable markup');
+  const result = configRequest(pebble, { type: 'load' });
+  assert.equal(result.sources[0].plugin, plugin.uuid);
+  assert.equal(result.sources[0].pluginName, plugin.name);
+  assert.equal(pebble.openedUrls.length, 0);
   assert.equal(pebble.pluginSubscriptions.length, 0, 'catalogue discovery does not read source data');
 });
 
@@ -766,14 +1745,8 @@ test('plugin action catalogue reaches settings for action-only plugins without i
   });
   var harness = createBundleHarness({}, false, { plugins: [plugin] });
   var pebble = harness.pebble;
-  var html;
-
-  pebble.emit('showConfiguration');
-  html = decodeURIComponent(pebble.openedUrls[0].split(',').slice(1).join(','));
-
-  assert.match(html, /plugin_actions/);
-  assert.match(html, /catalogueEncoded/);
-  assert.ok(html.indexOf(uuid) !== -1, 'action-only plugin appears in encoded catalogue');
+  const result = configRequest(pebble, { type: 'load' });
+  assert.equal(result.actions[0].plugin, uuid);
   assert.equal(pebble.actionInvocations.length, 0, 'settings discovery never invokes native action');
 });
 
@@ -1360,22 +2333,36 @@ test('built PebbleKit bundle syncs stored Response Sound setting on ready', func
   assert.equal(harness.pebble.messages[0].SpeakerFeedbackEnabled, 1);
 });
 
-test('built PebbleKit bundle normalizes and persists Response Sound webview changes', function() {
+test('built PebbleKit bundle normalizes and persists Speaker Volume configmessage changes', function() {
   var harness = createBundleHarness();
   var pebble = harness.pebble;
   var stored;
 
   pebble.emit('ready');
-  pebble.emit('webviewclosed', {
-    response: JSON.stringify({ SpeakerFeedbackEnabled: { value: '1' } })
-  });
+  assert.equal(pebble.messages[0].PlaybackVolume, 45);
+  assert.equal(saveDraft(pebble, { PlaybackVolume: '90' }).ok, true);
+  stored = JSON.parse(harness.localStorage.getItem('llm_thing_settings'));
+  assert.equal(stored.PlaybackVolume, 90);
+  assert.equal(pebble.messages[pebble.messages.length - 1].PlaybackVolume, 90);
+
+  assert.equal(saveDraft(pebble, { PlaybackVolume: '55' }).ok, true);
+  stored = JSON.parse(harness.localStorage.getItem('llm_thing_settings'));
+  assert.equal(stored.PlaybackVolume, 45);
+  assert.equal(pebble.messages[pebble.messages.length - 1].PlaybackVolume, 45);
+});
+
+test('built PebbleKit bundle normalizes and persists Response Sound configmessage changes', function() {
+  var harness = createBundleHarness();
+  var pebble = harness.pebble;
+  var stored;
+
+  pebble.emit('ready');
+  assert.equal(saveDraft(pebble, { SpeakerFeedbackEnabled: '1' }).ok, true);
   stored = JSON.parse(harness.localStorage.getItem('llm_thing_settings'));
   assert.equal(stored.SpeakerFeedbackEnabled, true);
   assert.equal(pebble.messages[pebble.messages.length - 1].SpeakerFeedbackEnabled, 1);
 
-  pebble.emit('webviewclosed', {
-    response: JSON.stringify({ SpeakerFeedbackEnabled: { value: '0' } })
-  });
+  assert.equal(saveDraft(pebble, { SpeakerFeedbackEnabled: '0' }).ok, true);
   stored = JSON.parse(harness.localStorage.getItem('llm_thing_settings'));
   assert.equal(stored.SpeakerFeedbackEnabled, false);
   assert.equal(pebble.messages[pebble.messages.length - 1].SpeakerFeedbackEnabled, 0);
@@ -1509,7 +2496,9 @@ test('live bundle response formats large thinking and bold text within font-size
   assert.ok(reconstructed.indexOf('\n\n[Truncated]') !== -1, 'truncation notice is present');
   assert.equal(/[\u0003\u0004]/.test(reconstructed), false, 'raw prompt markers do not leak into display output');
   assert.ok(reconstructed.indexOf('\u0001') !== -1 && reconstructed.indexOf('\u0002') !== -1, 'formatted bold markers remain');
-  assert.ok(reconstructed.indexOf('\u0005') !== -1 && reconstructed.indexOf('\u0006') !== -1, 'thinking style markers remain balanced');
+  assert.equal(reconstructed.indexOf('\u0005'), -1, 'oversized answer omits reasoning instead of opening small-text style');
+  assert.equal(reconstructed.indexOf('\u0006'), -1, 'oversized answer omits reasoning style closer');
+  assert.equal(reconstructed.indexOf('Thinking:\n'), -1, 'oversized answer omits reasoning section');
   assert.ok(pebble.messages.some(function(message) {
     return message.ResponseDone === 1 && Number(message.RequestId) === 7;
   }), 'formatted response transfer completes');
@@ -1533,4 +2522,84 @@ test('live bundle response formats large thinking and bold text within font-size
   }
   assert.deepEqual(styles, { bold: false, small: false, prompt: false }, 'truncation notice follows all style closers');
   assert.equal(reconstructed.substring(noticeIndex), '\n\n[Truncated]', 'truncation notice remains plain text at response end');
+});
+
+test('28pt display preserves concise answer when long reasoning exceeds character budget', function() {
+  var endpoint = 'https://offline.invalid/v1/responses';
+  var thinking = 'analysis ' + new Array(601).join('reasoning detail ');
+  var answer = '**Remember the milk.**';
+  var harness = createBundleHarness({
+    llm_thing_settings: JSON.stringify({
+      Endpoint: endpoint,
+      ApiKey: 'offline-key',
+      Model: 'offline-model',
+      MaxToolCalls: 0,
+      ShowThinking: true,
+      FontSize: 28
+    })
+  }, true);
+  var pebble = harness.pebble;
+  var request;
+  var chunks;
+  var reconstructed;
+  var noticeIndex;
+  var state = { bold: false, prompt: false, small: false };
+  var i;
+  var ch;
+
+  pebble.emit('ready');
+  flushManualSends(pebble);
+  pebble.emit('appmessage', { payload: { RequestId: 8, RequestText: 'question' } });
+  request = FakeXMLHttpRequest.last();
+  request.respond(200, {
+    output_text: answer,
+    output: [{ type: 'reasoning', summary: [{ text: thinking }] }]
+  });
+  flushManualSends(pebble);
+
+  chunks = pebble.messages.filter(function(message) {
+    return message.ResponseChunk !== undefined;
+  }).map(function(message) {
+    return message.ResponseChunk;
+  });
+  reconstructed = chunks.join('');
+  assert.ok(chunks.length > 1, 'response is delivered in chunks');
+  chunks.forEach(function(chunk) {
+    assert.ok(Buffer.byteLength(chunk, 'utf8') <= 400, 'chunk stays within AppMessage byte limit');
+    assert.equal(hasUnpairedSurrogate(chunk), false, 'chunk contains no unpaired surrogate');
+  });
+  assert.ok(reconstructed.length <= 2400, 'FontSize 28 response respects character budget');
+  assert.ok(reconstructed.indexOf('Remember the milk.') !== -1,
+    'concise answer is preserved when reasoning alone exceeds the display budget');
+  assert.ok(reconstructed.indexOf('\u0001') !== -1 && reconstructed.indexOf('\u0002') !== -1,
+    'answer bold markers remain');
+  assert.ok(reconstructed.indexOf('\u0005') !== -1 && reconstructed.indexOf('\u0006') !== -1,
+    'thinking style markers remain balanced when answer and trimmed reasoning both fit');
+  assert.ok(reconstructed.indexOf('\u0005') < reconstructed.indexOf('\u0006'),
+    'thinking style opens before it closes');
+  noticeIndex = reconstructed.indexOf('\n\n[Truncated]');
+  assert.ok(noticeIndex !== -1, 'long reasoning is truncated');
+  for (i = 0; i < noticeIndex; i += 1) {
+    ch = reconstructed.charAt(i);
+    if (ch === '\u0001') {
+      state.bold = true;
+    } else if (ch === '\u0002') {
+      state.bold = false;
+    } else if (ch === '\u0003') {
+      state.prompt = true;
+    } else if (ch === '\u0004') {
+      state.prompt = false;
+    } else if (ch === '\u0005') {
+      state.small = true;
+    } else if (ch === '\u0006') {
+      state.small = false;
+    }
+  }
+  assert.deepEqual(state, { bold: false, prompt: false, small: false },
+    'truncation notice follows all style closers');
+  assert.equal(reconstructed.substring(noticeIndex), '\n\n[Truncated]',
+    'truncation notice remains plain text at response end');
+  assert.ok(pebble.messages.some(function(message) {
+    return message.ResponseDone === 1 && Number(message.RequestId) === 8;
+  }), 'formatted response transfer completes');
 });

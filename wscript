@@ -4,6 +4,7 @@
 # Feel free to customize this to your needs.
 #
 import os.path
+import subprocess
 
 top = '.'
 out = 'build'
@@ -20,10 +21,13 @@ def configure(ctx):
     change after calling ctx.load('pebble_sdk') and make sure to set the correct environment first.
     Universal configuration: add your change prior to calling ctx.load('pebble_sdk').
     """
+    # The SDK checks for named files during configure, before Waf runs tasks.
+    subprocess.check_call(['node', 'scripts/build-config.js'])
     ctx.load('pebble_sdk')
 
 
 def build(ctx):
+    subprocess.check_call(['node', 'scripts/build-config.js'])
     ctx.load('pebble_sdk')
 
     build_worker = os.path.exists('worker_src')

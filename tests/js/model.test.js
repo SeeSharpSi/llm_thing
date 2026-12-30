@@ -15,6 +15,23 @@ var originalSetTimeout = global.setTimeout;
 var originalClearTimeout = global.clearTimeout;
 var TEST_TOOL_CAP_NOTICE = 'Tool call budget exhausted. FINAL ANSWER ONLY. Use output.';
 
+function respondNativeToolsUnsupported(request, status) {
+  var body = JSON.parse(request.body);
+  assert.ok(body.tools && body.tools.length, 'native tool rejection requires tools actually sent');
+  request.respond(status || 400, 'Unsupported parameter "tools": function tools are not supported');
+}
+
+function respondUnknownEndpoint(request, message) {
+  var path = String(request.url || '').replace(/^[a-z]+:\/\/[^\/]+/i, '').replace(/[?#].*$/, '');
+  request.respond(404, message || ('unknown endpoint ' + (path || '/')));
+}
+
+function serializedBudgetItem(id, name, field, value) {
+  var item = { id: id, call_id: id, name: name };
+  item[field] = value;
+  return JSON.stringify(item).length;
+}
+
 function createHarness(overrides) {
   overrides = overrides || {};
   FakeXMLHttpRequest.reset();
@@ -206,7 +223,7 @@ function runMcpIsErrorModelScenario(useTextFallback) {
   providerRequest = FakeXMLHttpRequest.instances[3];
 
   if (useTextFallback) {
-    providerRequest.respond(400, 'native tools unsupported');
+    respondNativeToolsUnsupported(providerRequest);
     assert.equal(FakeXMLHttpRequest.instances.length, 5, 'HTTP 400 retries prompt in text-tool mode');
     FakeXMLHttpRequest.instances[4].respond(200, {
       choices: [{ message: { content: '{"tool_calls":[{"id":"error-call","name":"ErrorServer__fail","arguments":{}}]}' } }]
@@ -581,7 +598,7 @@ test('text fallback finalization overrides tool JSON instructions and treats JSO
   var answer = '{"tool_calls":[{"name":"lookup","arguments":{}}]}';
 
   harness.model.requestCompletion(104, 'Use lookup');
-  FakeXMLHttpRequest.instances[0].respond(400, 'native tools unsupported');
+  respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0]);
   FakeXMLHttpRequest.instances[1].respond(200, {
     output_text: '{"tool_calls":[{"id":"call-1","name":"lookup","arguments":{}}]}'
   });
@@ -629,8 +646,14 @@ test('unexpected native tool call during finalization is rejected without execut
 
 test('MCP discovery unavailable labels appear in first model progress only when present', function() {
   function run(labels, expected, requestId, retryNative) {
+    var discovered = retryNative ? [{
+      name: 'lookup', description: 'Lookup', parameters: { type: 'object', properties: {} }
+    }] : [];
+    var discoveredMap = retryNative ? {
+      lookup: { kind: 'builtin', parameters: { type: 'object', properties: {} } }
+    } : {};
     var tools = {
-      discoverPhoneTools: function(settings, id, callback) { callback(null, [], {}, labels); },
+      discoverPhoneTools: function(settings, id, callback) { callback(null, discovered, discoveredMap, labels); },
       runToolCalls: function(id, calls, map, callback) { callback([]); },
       formatToolCallLabel: function() { return 'Tool'; }
     };
@@ -647,7 +670,7 @@ test('MCP discovery unavailable labels appear in first model progress only when 
       return entry[0] === 'Writing reply' && entry[1].length <= 60;
     }), 'detail fits compact watch progress budget');
     if (retryNative) {
-      FakeXMLHttpRequest.last().respond(400, 'native tools unsupported');
+      respondNativeToolsUnsupported(FakeXMLHttpRequest.last());
       assert.ok(harness.watch.progress.some(function(entry) {
         return entry[0] === 'Writing reply' && entry[1] === expected;
       }), 'unavailable detail survives native compatibility fallback');
@@ -828,14 +851,19 @@ test('tool results are capped by per-result and total context budgets', function
 
   followUp = JSON.parse(FakeXMLHttpRequest.instances[1].body);
   outputs = followUp.input.filter(function(item) { return item.type === 'function_call_output'; });
-  assert.equal(JSON.parse(outputs[0].output).result.length, 6000);
-  assert.equal(JSON.parse(outputs[1].output).result.length, 5846);
-  assert.equal(JSON.parse(outputs[2].output).result.length, 96);
+  assert.equal(JSON.parse(outputs[0].output).result.length, 5937);
+  assert.equal(JSON.parse(outputs[1].output).result.length, 5682);
+  assert.equal(JSON.parse(outputs[2].output).result.length, 129);
+  assert.equal(outputs[0].output.length, 5950, 'serialized result wrapper counts toward budget');
+  assert.equal(outputs[1].output.length, 5695, 'serialized result wrapper counts toward budget');
+  assert.equal(outputs[2].output.length, 142, 'serialized result wrapper counts toward budget');
   assert.match(JSON.parse(outputs[1].output).result, /\[truncated\]$/);
   assert.match(JSON.parse(outputs[2].output).result, /\[truncated\]$/);
-  var emittedChars = JSON.parse(outputs[0].output).result.length +
-    JSON.parse(outputs[1].output).result.length + JSON.parse(outputs[2].output).result.length +
-    TEST_TOOL_CAP_NOTICE.length;
+  var emittedChars =
+    serializedBudgetItem('call-1', 'lookup1', 'result', JSON.parse(outputs[0].output).result) +
+    serializedBudgetItem('call-2', 'lookup2', 'result', JSON.parse(outputs[1].output).result) +
+    serializedBudgetItem('call-3', 'lookup3', 'result', JSON.parse(outputs[2].output).result) +
+    (3 + 1) + (TEST_TOOL_CAP_NOTICE.length + 1);
   assert.equal(emittedChars, 12000);
   FakeXMLHttpRequest.instances[1].respond(200, { output_text: 'Final' });
   assert.deepEqual(harness.watch.responses, ['Final']);
@@ -951,7 +979,7 @@ test('large structured tool results stay parseable and obey budgets across provi
         },
         formatToolCallLabel: function(call) { return call.name; }
       };
-      var settings = { MaxToolCalls: 3 };
+      var settings = { MaxToolCalls: 3, ContextWindow: 1000000 };
       var endpoint = 'https://api.example.test/v1/responses';
       var harness;
       var outputs;
@@ -972,9 +1000,16 @@ test('large structured tool results stay parseable and obey budgets across provi
       }
       harness = createHarness({ settings: settings, tools: tools });
       harness.model.requestCompletion(110 + providers.indexOf(provider), 'Use structured tools');
-      FakeXMLHttpRequest.instances[0].respond(200, responseFor(provider, calls));
-      assert.equal(FakeXMLHttpRequest.instances.length, 2, provider + ' sends one follow-up request');
-      outputs = outputsFrom(provider, FakeXMLHttpRequest.instances[1].body);
+      var followUpIndex = 1;
+      if (provider === 'text') {
+        respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0]);
+        FakeXMLHttpRequest.instances[1].respond(200, responseFor(provider, calls));
+        followUpIndex = 2;
+      } else {
+        FakeXMLHttpRequest.instances[0].respond(200, responseFor(provider, calls));
+      }
+      assert.equal(FakeXMLHttpRequest.instances.length, followUpIndex + 1, provider + ' sends one follow-up request');
+      outputs = outputsFrom(provider, FakeXMLHttpRequest.instances[followUpIndex].body);
       assert.equal(outputs.length, 3, provider + ' returns every tool result');
        assert.equal(outputs[0].result.text, 'Readable MCP text remains alongside data.', provider + ' keeps mixed text');
        assert.equal(outputs[0].result.structuredContent.data.length, 5589, provider + ' keeps first structured JSON intact');
@@ -984,10 +1019,13 @@ test('large structured tool results stay parseable and obey budgets across provi
        assert.equal(outputs[2].result.text, 'Readable text survives budget reduction.', provider + ' keeps readable text when structure exceeds remaining budget');
       var payloadChars = 0;
       outputs.forEach(function(output) {
-        payloadChars += output.error ? output.error.length : JSON.stringify(output.result).length;
+        payloadChars += JSON.stringify(output).length;
       });
+      if (provider === 'text') {
+        payloadChars += outputs.length + 1;
+      }
       payloadChars += TEST_TOOL_CAP_NOTICE.length;
-       assert.ok(payloadChars <= 12000, provider + ' error/omission payloads count against total budget');
+       assert.ok(payloadChars <= 12000, provider + ' error/omission payloads with wrappers count against total budget');
        assert.equal(JSON.parse(JSON.stringify(outputs[0])).result.structuredContent.data.length, 5589, provider + ' output remains serializable');
     }(providers[i]));
   }
@@ -1009,15 +1047,15 @@ test('oversized structured output becomes valid omission while plain text still 
   var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: tools });
   harness.model.requestCompletion(111, 'Use tool');
   FakeXMLHttpRequest.instances[0].respond(200, { output: [
-    { type: 'function_call', call_id: 'structured', name: 'lookup', arguments: '{}' },
-    { type: 'function_call', call_id: 'plain', name: 'lookup', arguments: '{}' }
+    { type: 'function_call', call_id: 'structured', name: 'lookup', arguments: '{"target":"structured"}' },
+    { type: 'function_call', call_id: 'plain', name: 'lookup', arguments: '{"target":"plain"}' }
   ] });
   var followUp = JSON.parse(FakeXMLHttpRequest.instances[1].body);
   var outputs = followUp.input.filter(function(item) { return item.type === 'function_call_output'; });
   var structured = JSON.parse(outputs[0].output);
   var plain = JSON.parse(outputs[1].output);
   assert.match(structured.result.error, /per-result limit exceeded/);
-  assert.equal(plain.result.length, 6000);
+  assert.equal(plain.result.length, 5940);
   assert.match(plain.result, /\[truncated\]$/);
 });
 
@@ -1025,7 +1063,7 @@ test('tool-result reserve preserves complete errors at exact aggregate boundary 
   var definitions = [];
   var toolMap = {};
   var names = ['lookup1', 'lookup2', 'lookup3', 'lookup4'];
-  var fullError = new Array(97).join('E');
+  var fullError = new Array(129).join('E');
   var tools = {
     discoverPhoneTools: function(settings, requestId, callback) { callback(null, definitions, toolMap); },
     runToolCalls: function(requestId, calls, map, callback) {
@@ -1057,8 +1095,8 @@ test('tool-result reserve preserves complete errors at exact aggregate boundary 
 
   firstFollowUp = JSON.parse(FakeXMLHttpRequest.instances[1].body);
   outputs = firstFollowUp.input.filter(function(item) { return item.type === 'function_call_output'; });
-  assert.equal(JSON.parse(outputs[0].output).result.length, 6000);
-  assert.equal(JSON.parse(outputs[1].output).result.length, 5750);
+  assert.equal(JSON.parse(outputs[0].output).result.length, 5937);
+  assert.equal(JSON.parse(outputs[1].output).result.length, 5491);
   assert.match(JSON.parse(outputs[0].output).result, /\[truncated\]$/);
   assert.match(JSON.parse(outputs[1].output).result, /\[truncated\]$/);
 
@@ -1071,12 +1109,14 @@ test('tool-result reserve preserves complete errors at exact aggregate boundary 
   assert.equal(outputs.length, 4);
   assert.equal(JSON.parse(outputs[2].output).error, fullError);
   assert.equal(JSON.parse(outputs[3].output).error, fullError);
-  outputChars = JSON.parse(outputs[0].output).result.length +
-    JSON.parse(outputs[1].output).result.length +
-    JSON.parse(outputs[2].output).error.length +
-    JSON.parse(outputs[3].output).error.length +
-    TEST_TOOL_CAP_NOTICE.length;
-  assert.equal(outputChars, 12000);
+  outputChars =
+    serializedBudgetItem('call-1', 'lookup1', 'result', JSON.parse(outputs[0].output).result) +
+    serializedBudgetItem('call-2', 'lookup2', 'result', JSON.parse(outputs[1].output).result) +
+    serializedBudgetItem('call-3', 'lookup3', 'error', JSON.parse(outputs[2].output).error) +
+    serializedBudgetItem('call-4', 'lookup4', 'error', JSON.parse(outputs[3].output).error) +
+    (2 + 1) + (2 + 1) + (TEST_TOOL_CAP_NOTICE.length + 1);
+  assert.equal(outputChars, 11999, 'serialized wrappers consume all but one budget character');
+  assert.ok(outputChars <= 12000, 'complete errors stay within serialized aggregate budget');
   FakeXMLHttpRequest.instances[2].respond(200, { output_text: 'Done' });
   assert.deepEqual(harness.watch.responses, ['Done']);
 });
@@ -1122,10 +1162,10 @@ test('many tool errors and skipped-call errors share bounded aggregate budget', 
     } else {
       assert.equal(error, 'Tool call budget exhausted');
     }
-    totalErrorChars += error.length;
+    totalErrorChars += serializedBudgetItem('call-' + index, 'lookup' + index, 'error', error);
   });
-  totalErrorChars += TEST_TOOL_CAP_NOTICE.length;
-  assert.ok(totalErrorChars <= 12000);
+  totalErrorChars += (outputs.length + 1) + (TEST_TOOL_CAP_NOTICE.length + 1);
+  assert.ok(totalErrorChars <= 12000, 'serialized error items, array wrapper, and notice share total budget');
   assert.notEqual(JSON.stringify(body.input).indexOf(TEST_TOOL_CAP_NOTICE), -1,
     'cap notice stays fixed-size and does not include growing skipped-call counts');
 });
@@ -1156,6 +1196,98 @@ test('ShowThinking true does not duplicate <think> content in answer section', f
   assert.equal(answerSection.indexOf('secret reasoning'), -1, 'reasoning not duplicated in answer');
 });
 
+test('native mode never interprets ordinary JSON text as tool calls across protocols', function() {
+  var toolJson = JSON.stringify({
+    tool_calls: [{ id: 'text-call', name: 'lookup', arguments: {} }]
+  });
+  var cases = [
+    {
+      name: 'Responses',
+      settings: { MaxToolCalls: 2 },
+      response: { output_text: toolJson }
+    },
+    {
+      name: 'Chat',
+      settings: {
+        ApiMode: 'chat-completions',
+        Endpoint: 'https://api.example.test/v1/chat/completions',
+        MaxToolCalls: 2
+      },
+      response: { choices: [{ message: { content: toolJson } }] }
+    },
+    {
+      name: 'Messages',
+      settings: {
+        ApiMode: 'messages',
+        Endpoint: 'https://api.anthropic.example.test/v1/messages',
+        MaxToolCalls: 2
+      },
+      response: { content: [{ type: 'text', text: toolJson }] }
+    }
+  ];
+  var i;
+
+  for (i = 0; i < cases.length; i += 1) {
+    (function(item) {
+      var runCalls = [];
+      var harness = createHarness({ settings: item.settings, tools: nativeToolsStub(runCalls) });
+
+      harness.model.requestCompletion(520 + i, 'Answer only');
+      assert.ok(JSON.parse(FakeXMLHttpRequest.instances[0].body).tools, item.name + ' sent native tools');
+      FakeXMLHttpRequest.instances[0].respond(200, item.response);
+
+      assert.equal(runCalls.length, 0, item.name + ' never executes tool_calls JSON from text');
+      assert.equal(FakeXMLHttpRequest.instances.length, 1, item.name + ' makes no tool follow-up');
+      assert.deepEqual(harness.watch.responses, [toolJson], item.name + ' treats JSON as ordinary answer text');
+    }(cases[i]));
+  }
+});
+
+test('text fallback requires a complete whole tool_calls object and rejects embedded examples', function() {
+  var toolJson = '{"tool_calls":[{"id":"call_1","name":"lookup","arguments":{}}]}';
+  var invalidAnswers = [
+    'Example: ' + toolJson + ' done',
+    JSON.stringify([{ id: 'call_1', name: 'lookup', arguments: {} }]),
+    JSON.stringify({ tool_call: { name: 'lookup', arguments: {} } }),
+    JSON.stringify({ name: 'lookup', arguments: {} })
+  ];
+  var i;
+
+  for (i = 0; i < invalidAnswers.length; i += 1) {
+    (function(answer, index) {
+      var runCalls = [];
+      var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: nativeToolsStub(runCalls) });
+
+      harness.model.requestCompletion(530 + index, 'Use tool');
+      respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0]);
+      FakeXMLHttpRequest.instances[1].respond(200, { output_text: answer });
+
+      assert.equal(runCalls.length, 0, 'non-whole tool call text never executes tools');
+      assert.equal(FakeXMLHttpRequest.instances.length, 2, 'no tool follow-up is requested');
+      assert.deepEqual(harness.watch.responses, [answer], 'answer text is returned unchanged');
+    }(invalidAnswers[i], i));
+  }
+});
+
+test('text fallback blocks malformed explicit tool_calls JSON without executing tools', function() {
+  var runCalls = [];
+  var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: nativeToolsStub(runCalls) });
+
+  harness.model.requestCompletion(535, 'Use tool');
+  respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0]);
+  FakeXMLHttpRequest.instances[1].respond(200, {
+    output_text: '{"tool_calls":[{"id":"call_1","name":"lookup","arguments":{}}'
+  });
+
+  assert.equal(runCalls.length, 0, 'truncated tool_calls JSON never executes tools');
+  assert.equal(FakeXMLHttpRequest.instances.length, 3, 'malformed explicit tool_calls gets a bounded text retry');
+  assert.match(JSON.stringify(JSON.parse(FakeXMLHttpRequest.instances[2].body)),
+    /Tool call blocked: Malformed tool_calls JSON/);
+  FakeXMLHttpRequest.instances[2].respond(200, { output_text: 'Final answer' });
+  assert.deepEqual(harness.watch.responses, ['Final answer']);
+  assert.equal(runCalls.length, 0);
+});
+
 test('text tool-call JSON parsing ignores surrounding <think> blocks', function() {
   var T = '<' + String.fromCharCode(116,104,105,110,107) + '>';
   var CT = '<' + '/' + String.fromCharCode(116,104,105,110,107) + '>';
@@ -1175,7 +1307,7 @@ test('text tool-call JSON parsing ignores surrounding <think> blocks', function(
   var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: tools });
 
   harness.model.requestCompletion(22, 'Use tool');
-  FakeXMLHttpRequest.instances[0].respond(400, 'unsupported tools');
+  respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0], 422);
   var toolJson = '{"tool_calls":[{"id":"call_1","name":"lookup","arguments":{}}]}';
   FakeXMLHttpRequest.instances[1].respond(200, { output_text: T + 'let me call lookup' + CT + toolJson });
   assert.equal(runCalls.length, 1, 'tool parsed and run');
@@ -1300,7 +1432,7 @@ test('HTTP 429 retries once honoring Retry-After then succeeds', function() {
   assert.deepEqual(harness.watch.responses, ['OK']);
 });
 
-test('HTTP 500 rotates across known auto-mode endpoints and remembers only the success', function() {
+test('HTTP 500 retries the same auto-mode endpoint once and remembers only the success', function() {
   var harness = createHarness();
   harness.model.requestCompletion(41, 'Hi');
 
@@ -1316,12 +1448,57 @@ test('HTTP 500 rotates across known auto-mode endpoints and remembers only the s
   first.respond(500, 'err-a');
 
   var second = FakeXMLHttpRequest.instances[1];
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'HTTP 500 retries the same endpoint once');
+  assert.equal(second.url, 'https://api.example.test/v1/responses', 'HTTP 500 does not rotate protocol');
+  assert.equal(second.headers.Authorization, 'Bearer test-key');
+  assert.ok(Array.isArray(JSON.parse(second.body).input), 'HTTP 500 retry keeps Responses input shape');
+  assert.equal(JSON.parse(second.body).messages, undefined);
+  second.respond(200, { output_text: 'Responses answer' });
+
+  assert.deepEqual(harness.watch.errors, [], 'no terminal error after transient retry success');
+  assert.deepEqual(harness.watch.responses, ['Responses answer']);
+  assert.deepEqual(harness.endpointCache.rememberCalls, [
+    { endpoint: 'https://api.example.test/v1/responses', model: 'test-model', protocol: 'responses' }
+  ]);
+});
+
+test('HTTP 500 twice stops without rotating or caching', function() {
+  var harness = createHarness();
+  harness.model.requestCompletion(42, 'Hi');
+
+  FakeXMLHttpRequest.instances[0].respond(500, 'err-a');
+  assert.equal(FakeXMLHttpRequest.instances.length, 2);
+  assert.equal(FakeXMLHttpRequest.instances[1].url, 'https://api.example.test/v1/responses');
+
+  FakeXMLHttpRequest.instances[1].respond(500, 'err-b');
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'exactly one same-endpoint retry');
+  assert.deepEqual(harness.watch.errors, ['HTTP 500: err-b']);
+  assert.deepEqual(harness.watch.responses, []);
+  assert.deepEqual(harness.endpointCache.rememberCalls, []);
+});
+
+test('HTTP 404 unknown endpoint rotates across known auto-mode endpoints and remembers only the success', function() {
+  var harness = createHarness();
+  harness.model.requestCompletion(43, 'Hi');
+
+  var first = FakeXMLHttpRequest.instances[0];
+  assert.equal(first.url, 'https://api.example.test/v1/responses');
+  assert.deepEqual(harness.endpointCache.getCalls, [
+    { endpoint: 'https://api.example.test/v1/responses', model: 'test-model' }
+  ]);
+  assert.equal(JSON.parse(first.body).reasoning, undefined);
+  assert.ok(JSON.parse(first.body).input);
+  assert.equal(first.headers.Authorization, 'Bearer test-key');
+  assert.equal(harness.endpointCache.rememberCalls.length, 0, 'no remember before success');
+  respondUnknownEndpoint(first);
+
+  var second = FakeXMLHttpRequest.instances[1];
   assert.equal(second.url, 'https://api.example.test/v1/chat/completions');
   assert.equal(second.headers.Authorization, 'Bearer test-key');
   assert.equal(second.headers['x-api-key'], undefined);
   assert.ok(JSON.parse(second.body).messages);
   assert.equal(JSON.parse(second.body).input, undefined);
-  second.respond(500, 'err-b');
+  respondUnknownEndpoint(second);
 
   var third = FakeXMLHttpRequest.instances[2];
   assert.equal(third.url, 'https://api.example.test/v1/messages');
@@ -1342,17 +1519,17 @@ test('HTTP 500 rotates across known auto-mode endpoints and remembers only the s
   ]);
 });
 
-test('HTTP 500 across all candidates stops once per candidate and never remembers', function() {
+test('HTTP 404 unknown endpoint across all candidates stops once per candidate and never remembers', function() {
   var harness = createHarness();
   harness.model.requestCompletion(420, 'Hi');
 
-  FakeXMLHttpRequest.instances[0].respond(500, 'err-a');
+  respondUnknownEndpoint(FakeXMLHttpRequest.instances[0]);
   assert.equal(FakeXMLHttpRequest.instances.length, 2);
 
-  FakeXMLHttpRequest.instances[1].respond(500, 'err-b');
+  respondUnknownEndpoint(FakeXMLHttpRequest.instances[1]);
   assert.equal(FakeXMLHttpRequest.instances.length, 3, 'third candidate instantiated synchronously');
 
-  FakeXMLHttpRequest.instances[2].respond(500, 'err-c');
+  respondUnknownEndpoint(FakeXMLHttpRequest.instances[2]);
   assert.equal(FakeXMLHttpRequest.instances.length, 3, 'one attempt per candidate, no duplicates');
   assert.deepEqual(
     FakeXMLHttpRequest.instances.map(function(r) { return r.url; }),
@@ -1362,17 +1539,18 @@ test('HTTP 500 across all candidates stops once per candidate and never remember
       'https://api.example.test/v1/messages'
     ]
   );
-  assert.deepEqual(harness.watch.errors, ['HTTP 500: err-c']);
+  assert.deepEqual(harness.watch.errors, ['HTTP 404: unknown endpoint /v1/messages']);
   assert.deepEqual(harness.watch.responses, []);
   assert.deepEqual(harness.endpointCache.rememberCalls, []);
 });
 
-test('ordinary HTTP 404 does not retry', function() {
+test('ordinary HTTP 404 not found is terminal and does not rotate or retry', function() {
   var harness = createHarness({ settings: { MaxToolCalls: 0 } });
   harness.model.requestCompletion(42, 'Hi');
   FakeXMLHttpRequest.instances[0].respond(404, 'not found');
   assert.equal(FakeXMLHttpRequest.instances.length, 1);
   assert.deepEqual(harness.watch.errors, ['HTTP 404: not found']);
+  assert.deepEqual(harness.endpointCache.rememberCalls, []);
 });
 
 test('HTTP 401 does not retry', function() {
@@ -1433,14 +1611,23 @@ test('Responses refusal returns concise refusal text without shape diagnostics',
   assert.equal(harness.watch.responses[0], 'I cannot help with that.');
 });
 
-test('Responses incomplete returns concise incomplete reason', function() {
+test('Responses incomplete returns concise incomplete reason after one tool-free recovery', function() {
   var harness = createHarness({ settings: { MaxToolCalls: 0 } });
   harness.model.requestCompletion(49, 'Long');
-  FakeXMLHttpRequest.last().respond(200, {
+  FakeXMLHttpRequest.instances[0].respond(200, {
     status: 'incomplete',
     incomplete_details: { reason: 'max_output_tokens' },
     output_text: ''
   });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'one recovery request is sent');
+  assert.equal(JSON.parse(FakeXMLHttpRequest.instances[1].body).tools, undefined, 'recovery is tool-free');
+  assert.match(JSON.stringify(JSON.parse(FakeXMLHttpRequest.instances[1].body)), /FINAL-ANSWER-ONLY RECOVERY/);
+  FakeXMLHttpRequest.instances[1].respond(200, {
+    status: 'incomplete',
+    incomplete_details: { reason: 'max_output_tokens' },
+    output_text: ''
+  });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'recovery is attempted only once');
   assert.equal(harness.watch.responses[0], 'Response incomplete: max_output_tokens');
 });
 
@@ -1451,11 +1638,171 @@ test('Chat Completions message.refusal returned concisely', function() {
   assert.equal(harness.watch.responses[0], 'Refused.');
 });
 
-test('empty Responses yields concise message not shape diagnostic', function() {
+test('empty Responses yields concise message after one tool-free recovery', function() {
   var harness = createHarness({ settings: { MaxToolCalls: 0 } });
   harness.model.requestCompletion(51, 'X');
-  FakeXMLHttpRequest.last().respond(200, { output: [] });
+  FakeXMLHttpRequest.instances[0].respond(200, { output: [] });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'one recovery request is sent');
+  assert.equal(JSON.parse(FakeXMLHttpRequest.instances[1].body).tools, undefined);
+  FakeXMLHttpRequest.instances[1].respond(200, { output: [] });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'recovery is attempted only once');
   assert.equal(harness.watch.responses[0], 'No response text.');
+});
+
+test('partial length response recovers once without tools and returns continued answer', function() {
+  var runCalls = [];
+  var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: nativeToolsStub(runCalls) });
+
+  harness.model.requestCompletion(511, 'Finish this');
+  FakeXMLHttpRequest.instances[0].respond(200, {
+    status: 'incomplete',
+    incomplete_details: { reason: 'max_output_tokens' },
+    output_text: 'Partial'
+  });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'one recovery request starts');
+  var recoveryBody = JSON.parse(FakeXMLHttpRequest.instances[1].body);
+  assert.equal(recoveryBody.tools, undefined, 'partial recovery sends no tools');
+  assert.match(JSON.stringify(recoveryBody), /CONTINUE-ONLY RECOVERY/);
+  assert.match(JSON.stringify(recoveryBody), /Partial/);
+  assert.equal(runCalls.length, 0, 'no tools run before recovery');
+
+  FakeXMLHttpRequest.instances[1].respond(200, { output_text: ' continued answer' });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'recovery success makes no extra request');
+  assert.deepEqual(harness.watch.responses, ['Partial continued answer']);
+  assert.equal(runCalls.length, 0, 'tools remain unused during recovery');
+});
+
+test('reasoning-only empty response recovers once without tools and returns final answer', function() {
+  var runCalls = [];
+  var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: nativeToolsStub(runCalls) });
+
+  harness.model.requestCompletion(512, 'Answer');
+  FakeXMLHttpRequest.instances[0].respond(200, {
+    output: [{ type: 'reasoning', summary: [{ type: 'summary_text', text: 'thinking only' }] }]
+  });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'empty response triggers one recovery');
+  var recoveryBody = JSON.parse(FakeXMLHttpRequest.instances[1].body);
+  assert.equal(recoveryBody.tools, undefined, 'empty recovery sends no tools');
+  assert.match(JSON.stringify(recoveryBody), /FINAL-ANSWER-ONLY RECOVERY/);
+
+  FakeXMLHttpRequest.instances[1].respond(200, { output_text: 'Recovered answer' });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2);
+  assert.deepEqual(harness.watch.responses, ['Recovered answer']);
+  assert.equal(runCalls.length, 0);
+});
+
+test('exhausted length recovery preserves partial and marks failure once across protocols', function() {
+  var cases = [
+    {
+      name: 'Responses',
+      settings: { MaxToolCalls: 2 },
+      first: {
+        status: 'incomplete',
+        incomplete_details: { reason: 'max_output_tokens' },
+        output_text: 'Partial answer'
+      },
+      empty: {
+        status: 'incomplete',
+        incomplete_details: { reason: 'max_output_tokens' },
+        output_text: ''
+      }
+    },
+    {
+      name: 'Chat',
+      settings: {
+        ApiMode: 'chat-completions',
+        Endpoint: 'https://api.example.test/v1/chat/completions',
+        MaxToolCalls: 2
+      },
+      first: { choices: [{ finish_reason: 'length', message: { content: 'Partial answer' } }] },
+      empty: { choices: [{ finish_reason: 'length', message: { content: '' } }] }
+    },
+    {
+      name: 'Messages',
+      settings: {
+        ApiMode: 'messages',
+        Endpoint: 'https://api.anthropic.example.test/v1/messages',
+        MaxToolCalls: 2
+      },
+      first: { content: [{ type: 'text', text: 'Partial answer' }], stop_reason: 'max_tokens' },
+      empty: { content: [], stop_reason: 'max_tokens' }
+    }
+  ];
+  var i;
+
+  for (i = 0; i < cases.length; i += 1) {
+    (function(item) {
+      var runCalls = [];
+      var harness = createHarness({ settings: item.settings, tools: nativeToolsStub(runCalls) });
+      var recoveryBody;
+
+      harness.model.requestCompletion(513 + i, 'Long answer');
+      FakeXMLHttpRequest.instances[0].respond(200, item.first);
+      assert.equal(FakeXMLHttpRequest.instances.length, 2, item.name + ' sends one recovery request');
+      recoveryBody = JSON.parse(FakeXMLHttpRequest.instances[1].body);
+      assert.equal(recoveryBody.tools, undefined, item.name + ' recovery request is tool-free');
+      assert.match(JSON.stringify(recoveryBody), /CONTINUE-ONLY RECOVERY/,
+        item.name + ' recovery continues preserved partial');
+      assert.match(JSON.stringify(recoveryBody), /Partial answer/,
+        item.name + ' recovery includes preserved partial');
+
+      FakeXMLHttpRequest.instances[1].respond(200, item.empty);
+      assert.equal(FakeXMLHttpRequest.instances.length, 2, item.name + ' attempts recovery only once');
+      assert.deepEqual(harness.watch.responses,
+        ['Partial answer\n\nResponse incomplete: continuation failed.'],
+        item.name + ' preserves partial and marks exhausted continuation');
+      assert.equal(runCalls.length, 0, item.name + ' never runs tools during recovery');
+    }(cases[i]));
+  }
+});
+
+test('recovery blocks unexpected tool calls and never executes them', function() {
+  var runCalls = [];
+  var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: nativeToolsStub(runCalls) });
+
+  harness.model.requestCompletion(516, 'Answer');
+  FakeXMLHttpRequest.instances[0].respond(200, {
+    status: 'incomplete',
+    incomplete_details: { reason: 'max_output_tokens' },
+    output_text: 'Partial answer'
+  });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2);
+  FakeXMLHttpRequest.instances[1].respond(200, {
+    output: [{ type: 'function_call', call_id: 'recovery-call', name: 'lookup', arguments: '{}' }]
+  });
+
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'blocked recovery tool call makes no follow-up');
+  assert.equal(runCalls.length, 0, 'recovery tool call never executes');
+  assert.deepEqual(harness.watch.responses, [
+    'Partial answer\n\nRecovery requested another tool. No additional actions were run. I can only provide a text answer.'
+  ]);
+});
+
+test('exhausted recovery bounds preserved partial to 12000 characters', function() {
+  var partial = new Array(13001).join('P');
+  var harness = createHarness({ settings: { MaxToolCalls: 0, ContextWindow: 1000000 } });
+
+  harness.model.requestCompletion(517, 'Very long answer');
+  FakeXMLHttpRequest.instances[0].respond(200, {
+    status: 'incomplete',
+    incomplete_details: { reason: 'max_output_tokens' },
+    output_text: partial
+  });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2);
+  var recoveryBody = JSON.parse(FakeXMLHttpRequest.instances[1].body);
+  assert.equal(recoveryBody.tools, undefined);
+  var assistantItems = recoveryBody.input.filter(function(item) { return item.role === 'assistant'; });
+  assert.equal(assistantItems.length, 1, 'bounded partial is replayed as assistant text');
+  assert.equal(assistantItems[0].content[0].text.length, 12000, 'recovery partial is capped at 12000 characters');
+  assert.equal(assistantItems[0].content[0].text, partial.substring(0, 12000));
+
+  FakeXMLHttpRequest.instances[1].respond(200, {
+    status: 'incomplete',
+    incomplete_details: { reason: 'max_output_tokens' },
+    output_text: ''
+  });
+  assert.equal(harness.watch.responses[0],
+    partial.substring(0, 12000) + '\n\nResponse incomplete: continuation failed.');
 });
 
 test('ShowThinking live history stores answer-only representation', function() {
@@ -1501,10 +1848,11 @@ function nativeToolsStub(runCalls) {
   };
 }
 
-test('native tool 400 caches unsupported so next prompt uses text mode directly', function() {
+test('specific native tool rejection caches unsupported so next prompt uses text mode directly', function() {
   var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: nativeToolsStub([]) });
   harness.model.requestCompletion(60, 'prompt one');
-  FakeXMLHttpRequest.instances[0].respond(400, 'no native tools');
+  assert.ok(JSON.parse(FakeXMLHttpRequest.instances[0].body).tools, 'initial request actually sent tools');
+  respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0]);
   FakeXMLHttpRequest.instances[1].respond(200, { output_text: 'answer one' });
   assert.deepEqual(harness.watch.responses, ['answer one']);
 
@@ -1513,6 +1861,46 @@ test('native tool 400 caches unsupported so next prompt uses text mode directly'
   assert.equal(secondFirst.tools, undefined, 'second prompt skipped native attempt');
   FakeXMLHttpRequest.instances[2].respond(200, { output_text: 'answer two' });
   assert.deepEqual(harness.watch.responses, ['answer one', 'answer two']);
+});
+
+test('unrelated bad request does not cache native tools unsupported', function() {
+  var harness = createHarness({ settings: { MaxToolCalls: 2 }, tools: nativeToolsStub([]) });
+
+  harness.model.requestCompletion(601, 'prompt one');
+  assert.ok(JSON.parse(FakeXMLHttpRequest.instances[0].body).tools, 'native request sent tools');
+  FakeXMLHttpRequest.instances[0].respond(400, 'invalid temperature value');
+  assert.equal(FakeXMLHttpRequest.instances.length, 1, 'unrelated 400 is terminal');
+  assert.deepEqual(harness.watch.errors, ['HTTP 400: invalid temperature value']);
+
+  harness.model.requestCompletion(602, 'prompt two');
+  var secondBody = JSON.parse(FakeXMLHttpRequest.instances[1].body);
+  assert.ok(secondBody.tools && secondBody.tools.length, 'next prompt still attempts native tools');
+  FakeXMLHttpRequest.instances[1].respond(200, { output_text: 'native answer' });
+  assert.deepEqual(harness.watch.responses, ['native answer']);
+});
+
+test('tool-shaped HTTP error without tools actually sent does not cache unsupported', function() {
+  var runCalls = [];
+  var harness = createHarness({ settings: { MaxToolCalls: 1 }, tools: nativeToolsStub(runCalls) });
+
+  harness.model.requestCompletion(603, 'run one tool');
+  assert.ok(JSON.parse(FakeXMLHttpRequest.instances[0].body).tools, 'initial request sent tools');
+  FakeXMLHttpRequest.instances[0].respond(200, {
+    output: [{ type: 'function_call', call_id: 'call-1', name: 'lookup', arguments: '{}' }]
+  });
+  assert.equal(runCalls.length, 1);
+  assert.equal(FakeXMLHttpRequest.instances.length, 2);
+  assert.equal(JSON.parse(FakeXMLHttpRequest.instances[1].body).tools, undefined,
+    'final answer request sent no tools');
+  FakeXMLHttpRequest.instances[1].respond(400,
+    'Unsupported parameter "tools": function tools are not supported');
+  assert.match(harness.watch.errors[harness.watch.errors.length - 1], /HTTP 400/);
+
+  harness.model.requestCompletion(604, 'next prompt');
+  var nextBody = JSON.parse(FakeXMLHttpRequest.instances[2].body);
+  assert.ok(nextBody.tools && nextBody.tools.length, 'native tools remain enabled for next prompt');
+  FakeXMLHttpRequest.instances[2].respond(200, { output_text: 'still native' });
+  assert.deepEqual(harness.watch.responses, ['still native']);
 });
 
 test('Timeline native and text guidance consistently separates creation from editing', function() {
@@ -1550,7 +1938,7 @@ test('Timeline native and text guidance consistently separates creation from edi
   assert.doesNotMatch(nativeSystem, /watch delivery (?:is )?confirmed/i);
   assert.doesNotMatch(nativeSystem, /pebble_timeline_create_or_update_pin/);
 
-  FakeXMLHttpRequest.instances[0].respond(400, 'no native tools');
+  respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0]);
   textBody = JSON.parse(FakeXMLHttpRequest.instances[1].body);
   textSystem = textBody.input[0].content[0].text;
   assert.match(textSystem, /Available tools:/);
@@ -1690,13 +2078,18 @@ test('Messages thinking and text parse into ShowThinking wrapper without leaking
   assert.equal(harness.watch.responses[0], 'Thinking:\nDeep thought\n\nAnswer:\nVisible reply');
 });
 
-test('Messages stop_reason max_tokens surfaces incomplete reason', function() {
+test('Messages stop_reason max_tokens surfaces incomplete reason after one tool-free recovery', function() {
   var harness = createHarness({ settings: {
     Endpoint: 'https://api.anthropic.example.test/v1/messages',
     MaxToolCalls: 0
   } });
   harness.model.requestCompletion(76, 'Long');
-  FakeXMLHttpRequest.last().respond(200, { content: [], stop_reason: 'max_tokens' });
+  FakeXMLHttpRequest.instances[0].respond(200, { content: [], stop_reason: 'max_tokens' });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'one recovery request is sent');
+  assert.equal(JSON.parse(FakeXMLHttpRequest.instances[1].body).tools, undefined);
+  assert.match(JSON.stringify(JSON.parse(FakeXMLHttpRequest.instances[1].body)), /FINAL-ANSWER-ONLY RECOVERY/);
+  FakeXMLHttpRequest.instances[1].respond(200, { content: [], stop_reason: 'max_tokens' });
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'recovery is attempted only once');
   assert.equal(harness.watch.responses[0], 'Response incomplete: max_tokens');
 });
 
@@ -1860,9 +2253,9 @@ test('Messages tool call budget cap adds per-call error results plus cap notice 
   harness.model.requestCompletion(81, 'Use three tools');
   FakeXMLHttpRequest.instances[0].respond(200, {
     content: [
-      { type: 'tool_use', id: 'tu_c1', name: 'lookup', input: {} },
-      { type: 'tool_use', id: 'tu_c2', name: 'lookup', input: {} },
-      { type: 'tool_use', id: 'tu_c3', name: 'lookup', input: {} }
+      { type: 'tool_use', id: 'tu_c1', name: 'lookup', input: { q: 1 } },
+      { type: 'tool_use', id: 'tu_c2', name: 'lookup', input: { q: 2 } },
+      { type: 'tool_use', id: 'tu_c3', name: 'lookup', input: { q: 3 } }
     ]
   });
 
@@ -1974,11 +2367,11 @@ test('rotation preserves query and hash and never touches bare hostname endpoint
 
   var first = FakeXMLHttpRequest.instances[0];
   assert.equal(first.url, 'https://api.example.test/v1/messages/?api_ver=2023#frag', 'configured URL exact');
-  first.respond(500, 'err-a');
+  respondUnknownEndpoint(first);
 
   var second = FakeXMLHttpRequest.instances[1];
   assert.equal(second.url, 'https://api.example.test/v1/responses?api_ver=2023#frag', 'suffix replaced, query/hash preserved');
-  second.respond(500, 'err-b');
+  respondUnknownEndpoint(second);
 
   var third = FakeXMLHttpRequest.instances[2];
   assert.equal(third.url, 'https://api.example.test/v1/chat/completions?api_ver=2023#frag', 'fixed order after configured messages');
@@ -2044,6 +2437,38 @@ test('unknown custom endpoint keeps same-endpoint retry, no cache calls, no gues
   assert.deepEqual(harness.endpointCache.rememberCalls, []);
 });
 
+test('unknown endpoint 404 stays terminal for pinned, custom, and bare endpoints', function() {
+  var cases = [
+    {
+      name: 'explicit ApiMode',
+      settings: { ApiMode: 'responses', MaxToolCalls: 0 },
+      path: '/v1/responses'
+    },
+    {
+      name: 'custom path',
+      settings: { Endpoint: 'https://relay.internal.test/v1/generate', MaxToolCalls: 0 },
+      path: '/v1/generate'
+    },
+    {
+      name: 'bare hostname',
+      settings: { Endpoint: 'https://responses-proxy.internal.test', MaxToolCalls: 0 },
+      path: '/'
+    }
+  ];
+  var i;
+
+  for (i = 0; i < cases.length; i += 1) {
+    (function(item) {
+      var harness = createHarness({ settings: item.settings });
+      harness.model.requestCompletion(485 + i, 'Hi');
+      respondUnknownEndpoint(FakeXMLHttpRequest.instances[0]);
+      assert.equal(FakeXMLHttpRequest.instances.length, 1, item.name + ' does not rotate on unknown endpoint 404');
+      assert.deepEqual(harness.watch.errors, ['HTTP 404: unknown endpoint ' + item.path]);
+      assert.deepEqual(harness.endpointCache.rememberCalls, []);
+    }(cases[i]));
+  }
+});
+
 test('exact 502 retries the same auto-mode endpoint once without rotating or caching failures', function() {
   var successHarness = createHarness();
   successHarness.model.requestCompletion(490, 'Hi');
@@ -2078,8 +2503,8 @@ test('stale responses during rotation neither cache nor deliver', function() {
   var staleXhr = FakeXMLHttpRequest.instances[0];
 
   harness.model.requestCompletion(511, 'New');
-  staleXhr.respond(500, 'late 500');
-  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'stale 500 creates no rotated candidate');
+  respondUnknownEndpoint(staleXhr, 'unknown endpoint /v1/responses');
+  assert.equal(FakeXMLHttpRequest.instances.length, 2, 'stale 404 unknown endpoint creates no rotated candidate');
 
   FakeXMLHttpRequest.instances[1].respond(200, { output_text: 'Fresh answer' });
   assert.deepEqual(harness.watch.responses, ['Fresh answer'], 'only current request delivered');
@@ -2104,12 +2529,12 @@ test('remembered chat with configured unusual-case Messages endpoint orders chat
   var first = FakeXMLHttpRequest.instances[0];
   assert.equal(first.url, 'https://api.example.test/v1/chat/completions?api_ver=2023#frag', 'remembered chat candidate first, derived');
   assert.ok(JSON.parse(first.body).messages);
-  first.respond(500, 'err-a');
+  respondUnknownEndpoint(first);
 
   var second = FakeXMLHttpRequest.instances[1];
   assert.equal(second.url, 'https://api.example.test/v1/responses?api_ver=2023#frag', 'responses second in fixed order');
   assert.ok(JSON.parse(second.body).input);
-  second.respond(500, 'err-b');
+  respondUnknownEndpoint(second);
 
   var third = FakeXMLHttpRequest.instances[2];
   assert.equal(third.url, configured, 'configured protocol uses original endpoint byte-for-byte');
@@ -2139,11 +2564,11 @@ test('root-level https://host/messages rotates across three candidates without a
 
   var first = FakeXMLHttpRequest.instances[0];
   assert.equal(first.url, 'https://api.example.test/messages', 'configured URL exact first');
-  first.respond(500, 'err-a');
+  respondUnknownEndpoint(first);
 
   var second = FakeXMLHttpRequest.instances[1];
   assert.equal(second.url, 'https://api.example.test/responses', 'derived without /v1 prefix');
-  second.respond(500, 'err-b');
+  respondUnknownEndpoint(second);
 
   var third = FakeXMLHttpRequest.instances[2];
   assert.equal(third.url, 'https://api.example.test/chat/completions', 'derived without /v1 prefix');
@@ -2676,7 +3101,7 @@ test('post-mutation model failure retries final-answer-only across provider shap
     harness.model.requestCompletion(690 + i * 10, 'Create one event');
     firstModelIndex = 0;
     if (item.textFallback) {
-      FakeXMLHttpRequest.instances[0].respond(400, 'native tools unsupported');
+      respondNativeToolsUnsupported(FakeXMLHttpRequest.instances[0]);
       firstModelIndex = 1;
     }
     FakeXMLHttpRequest.instances[firstModelIndex].respond(200,
@@ -2798,6 +3223,20 @@ test('watch-delivery retry resends prepared text without a model or tool call an
   }), ['deliver this', 'delivery answer', 'next']);
 });
 
+test('oversized system prompt is rejected by default context budget before any model request', function() {
+  var large = new Array(500001).join('x');
+  var harness = createHarness({ settings: { MaxToolCalls: 0, SystemPrompt: large } });
+
+  harness.model.requestCompletion(720, 'Hello');
+  assert.equal(FakeXMLHttpRequest.instances.filter(function(request) {
+    return request.body !== null;
+  }).length, 0, 'no oversized request is sent');
+  assert.deepEqual(harness.watch.responses, []);
+  assert.equal(harness.watch.errors.length, 1);
+  assert.match(harness.watch.errors[0], /Context window exceeded/);
+  assert.match(harness.watch.errors[0], /Start a new chat or shorten the request/);
+});
+
 test('oversized retry capsules disable retry without truncating recovery records', function() {
   var large = new Array(500001).join('x');
   var setupHarness = createHarness({ settings: { Endpoint: '' } });
@@ -2877,7 +3316,7 @@ test('oversized retry capsules disable retry without truncating recovery records
   FakeXMLHttpRequest.last().respond(200, { output_text: 'fresh answer' });
 
   beforeToolsHarness = createHarness({
-    settings: { ApiMode: 'responses', MaxToolCalls: 2 },
+    settings: { ApiMode: 'responses', MaxToolCalls: 2, ContextWindow: 1000000 },
     tools: recoveryMutationTools(beforeToolMutations, beforeToolDiscoveries)
   });
   beforeToolsHarness.model.requestCompletion(731, large);
@@ -2918,7 +3357,8 @@ test('oversized retry capsules disable retry without truncating recovery records
     caseSettings = {
       ApiMode: item.apiMode,
       Endpoint: item.endpoint,
-      MaxToolCalls: 2
+      MaxToolCalls: 2,
+      ContextWindow: 1000000
     };
     if (item.systemPrompt) {
       caseSettings.SystemPrompt = item.systemPrompt;

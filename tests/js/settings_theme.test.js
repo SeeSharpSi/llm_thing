@@ -2,8 +2,8 @@
 
 var test = require('node:test');
 var assert = require('node:assert/strict');
-var theme = require('../../src/pkjs/settings_theme');
-var modelComponent = require('../../src/pkjs/model_selector_component');
+var theme = require('../legacy/settings_theme');
+var modelComponent = require('../legacy/model_selector_component');
 
 test('exports shared settings theme CSS', function() {
   assert.equal(typeof theme, 'string');

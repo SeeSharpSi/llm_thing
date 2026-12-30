@@ -88,13 +88,58 @@ test('MCP discovery timeout UI matches phone-side default and bounds', function(
   assert.equal(settings.extend(settings.DEFAULT_SETTINGS, { McpDiscoveryTimeoutMs: 30001 }).McpDiscoveryTimeoutMs, 30000);
 });
 
-test('model configuration uses the dynamic selector', function() {
-  var modelItem = configItems(config).filter(function(item) {
-    return item.messageKey === 'Model';
-  })[0];
+test('configuration uses saved providers with provider and model selectors', function() {
+  var providersItem = configItems(config).filter(function(item) { return item.messageKey === 'ProvidersJson'; })[0];
+  var mainItem = configItems(config).filter(function(item) { return item.messageKey === 'MainProviderId'; })[0];
+  var audioItem = configItems(config).filter(function(item) { return item.messageKey === 'AudioProviderId'; })[0];
+  var modelItem = configItems(config).filter(function(item) { return item.messageKey === 'Model'; })[0];
+  var audioModelItem = configItems(config).filter(function(item) { return item.messageKey === 'AudioModel'; })[0];
+  var transcriptionItem = configItems(config).filter(function(item) { return item.messageKey === 'TranscriptionProviderId'; })[0];
+  var transcriptionToggle = configItems(config).filter(function(item) { return item.messageKey === 'CustomTranscription'; })[0];
+  var transcriptionModelItem = configItems(config).filter(function(item) { return item.messageKey === 'TranscriptionModel'; })[0];
+  var ttsItem = configItems(config).filter(function(item) { return item.messageKey === 'TtsProviderId'; })[0];
+  var ttsToggle = configItems(config).filter(function(item) { return item.messageKey === 'CustomTts'; })[0];
+  var ttsModelItem = configItems(config).filter(function(item) { return item.messageKey === 'TtsModel'; })[0];
+  var ttsPromptItem = configItems(config).filter(function(item) { return item.messageKey === 'TtsPrompt'; })[0];
 
-  assert.equal(modelItem.type, 'model_selector');
+  assert.equal(providersItem.type, 'providers_manager');
+  assert.equal(providersItem.defaultValue, settings.DEFAULT_SETTINGS.ProvidersJson);
+  assert.equal(mainItem.type, 'model_choice');
+  assert.equal(mainItem.providersKey, 'ProvidersJson');
+  assert.equal(mainItem.modelKey, 'Model');
+  assert.equal(mainItem.defaultValue, settings.DEFAULT_SETTINGS.MainProviderId);
+  assert.equal(audioItem.type, 'provider_choice');
+  assert.equal(audioItem.modelKey, 'AudioModel');
+  assert.equal(audioItem.allowNone, true);
+  assert.equal(audioItem.defaultValue, settings.DEFAULT_SETTINGS.AudioProviderId);
+  assert.equal(transcriptionItem.type, audioItem.type);
+  assert.equal(transcriptionItem.providersKey, 'ProvidersJson');
+  assert.equal(transcriptionItem.modelKey, 'TranscriptionModel');
+  assert.equal(transcriptionItem.allowNone, true);
+  assert.equal(transcriptionItem.defaultValue, settings.DEFAULT_SETTINGS.TranscriptionProviderId);
+  assert.equal(transcriptionToggle.type, 'toggle');
+  assert.equal(transcriptionToggle.defaultValue, false);
+  assert.equal(ttsItem.type, audioItem.type);
+  assert.equal(ttsItem.providersKey, 'ProvidersJson');
+  assert.equal(ttsItem.modelKey, 'TtsModel');
+  assert.equal(ttsItem.allowNone, true);
+  assert.equal(ttsItem.defaultValue, settings.DEFAULT_SETTINGS.TtsProviderId);
+  assert.equal(ttsToggle.type, 'toggle');
+  assert.equal(ttsToggle.defaultValue, false);
+  assert.equal(ttsPromptItem.type, 'input');
+  assert.equal(ttsPromptItem.defaultValue, '');
+  assert.equal(modelItem.type, 'input');
+  assert.equal(modelItem.attributes.type, 'hidden');
   assert.equal(modelItem.defaultValue, settings.DEFAULT_SETTINGS.Model);
+  assert.equal(audioModelItem.type, 'input');
+  assert.equal(audioModelItem.attributes.type, 'hidden');
+  assert.equal(audioModelItem.defaultValue, settings.DEFAULT_SETTINGS.AudioModel);
+  assert.equal(transcriptionModelItem.type, 'input');
+  assert.equal(transcriptionModelItem.attributes.type, 'hidden');
+  assert.equal(transcriptionModelItem.defaultValue, settings.DEFAULT_SETTINGS.TranscriptionModel);
+  assert.equal(ttsModelItem.type, 'input');
+  assert.equal(ttsModelItem.attributes.type, 'hidden');
+  assert.equal(ttsModelItem.defaultValue, settings.DEFAULT_SETTINGS.TtsModel);
 });
 
 test('transient ConfigAction replaces the persistent DeleteAllPastChats control', function() {
@@ -132,19 +177,53 @@ test('watch settings sync excludes phone-only settings and secrets', function() 
   watch.syncWatchSettings(settings.DEFAULT_SETTINGS);
 
   assert.deepEqual(Object.keys(global.Pebble.messages[0]).sort(), [
-    'BackgroundColor', 'BoldTextColor', 'BuzzStrength', 'FontSize',
-    'PreserveChats', 'PromptBackgroundColor', 'ScrollLines',
+    'AudioMode', 'ConfirmPlayback', 'CustomTranscription', 'BackgroundColor', 'BoldTextColor', 'BuzzStrength', 'FontSize',
+    'PlaybackVolume', 'PreserveChats', 'PromptBackgroundColor', 'ScrollLines',
     'ShowInputContextSize', 'ShowOutputContextSize', 'SpeakerFeedbackEnabled', 'StartDictationQuickLaunch',
     'TextColor', 'TouchScrollEnabled'
   ].sort());
   assert.equal(global.Pebble.messages[0].SpeakerFeedbackEnabled, 0);
+  assert.equal(global.Pebble.messages[0].PlaybackVolume, 45);
   assert.equal(global.Pebble.messages[0].ApiKey, undefined);
+  assert.equal(global.Pebble.messages[0].AudioApiKey, undefined);
+  assert.equal(global.Pebble.messages[0].AudioMode, 0);
+  assert.equal(global.Pebble.messages[0].CustomTranscription, 0);
+  assert.equal(global.Pebble.messages[0].ConfirmPlayback, 0);
   assert.equal(global.Pebble.messages[0].McpServersJson, undefined);
   assert.equal(global.Pebble.messages[0].McpDiscoveryTimeoutMs, undefined);
   assert.equal(global.Pebble.messages[0].PluginSourcesJson, undefined);
   assert.equal(global.Pebble.messages[0].PluginActionsJson, undefined);
   assert.equal(global.Pebble.messages[0].DeleteAllPastChats, undefined);
   assert.equal(global.Pebble.messages[0].ConfigAction, undefined);
+});
+
+test('Speaker Volume setting offers stepped levels around the medium default', function() {
+  var volumeItem = configItems(config).filter(function(item) {
+    return item.messageKey === 'PlaybackVolume';
+  })[0];
+  var experimental = config.filter(function(item) {
+    return item.type === 'section' && item.items.some(function(sectionItem) {
+      return sectionItem.type === 'heading' && sectionItem.defaultValue === 'Experimental';
+    });
+  })[0];
+  var audioSectionItems = experimental.items.slice(
+    experimental.items.findIndex(function(item) {
+      return item.type === 'heading' && item.defaultValue === 'Audio';
+    }) + 1,
+    experimental.items.findIndex(function(item) {
+      return item.type === 'heading' && item.defaultValue === 'Transcription';
+    })
+  );
+
+  assert.ok(volumeItem);
+  assert.ok(audioSectionItems.indexOf(volumeItem) !== -1);
+  assert.equal(volumeItem.type, 'select');
+  assert.equal(volumeItem.label, 'Speaker Volume');
+  assert.equal(volumeItem.defaultValue, '45');
+  assert.deepEqual(volumeItem.options.map(function(option) { return option.value; }),
+    settings.PLAYBACK_VOLUMES.map(String));
+  assert.equal(settings.DEFAULT_SETTINGS.PlaybackVolume, 45);
+  assert.ok(packageJson.pebble.messageKeys.indexOf('PlaybackVolume') !== -1);
 });
 
 test('Response Sound is a default-off Watch Display toggle with a declared key', function() {
@@ -197,22 +276,38 @@ test('Pebble Memory is disabled by default and follows plugin sources and action
   var toggle = configured.filter(function(item) {
     return item.messageKey === 'PebbleMemoryToolEnabled';
   })[0];
-  var finalSection = config[config.length - 2];
+  var mcpSection = config.filter(function(item) {
+    return item.type === 'section' && item.items.some(function(sectionItem) {
+      return sectionItem.messageKey === 'McpServersJson';
+    });
+  })[0];
 
   assert.equal(toggle.label, 'Pebble Memory');
   assert.equal(toggle.defaultValue, false);
-  assert.equal(finalSection.type, 'section');
-  assert.deepEqual(finalSection.items.map(function(item) { return item.messageKey; }), [
+  assert.ok(mcpSection);
+  assert.deepEqual(mcpSection.items.map(function(item) { return item.messageKey; }), [
     'McpServersJson',
     'McpDiscoveryTimeoutMs',
     'PluginSourcesJson',
     'PluginActionsJson',
     'MemoriesJson'
   ]);
-  assert.equal(finalSection.items[1].type, 'input');
-  assert.equal(finalSection.items[2].type, 'plugin_sources');
-  assert.equal(finalSection.items[3].type, 'plugin_actions');
-  assert.equal(finalSection.items[4].type, 'memory_manager');
+  assert.equal(mcpSection.items[1].type, 'input');
+  assert.equal(mcpSection.items[2].type, 'plugin_sources');
+  assert.equal(mcpSection.items[3].type, 'plugin_actions');
+  assert.equal(mcpSection.items[4].type, 'memory_manager');
+  assert.equal(config[config.length - 1].type, 'submit');
+});
+
+test('experimental section is last before submit', function() {
+  var experimental = config.filter(function(item) {
+    return item.type === 'section' && item.items.some(function(sectionItem) {
+      return sectionItem.type === 'heading' && sectionItem.defaultValue === 'Experimental';
+    });
+  })[0];
+
+  assert.ok(experimental);
+  assert.equal(config.indexOf(experimental), config.length - 2);
   assert.equal(config[config.length - 1].type, 'submit');
 });
 
@@ -223,17 +318,22 @@ test('settings backup section sits before the final MCP and memory section witho
     });
   })[0];
   var backupItem;
-  var finalSection = config[config.length - 2];
+  var mcpSection = config.filter(function(item) {
+    return item.type === 'section' && item.items.some(function(sectionItem) {
+      return sectionItem.messageKey === 'McpServersJson';
+    });
+  })[0];
 
   assert.ok(backupSection);
-  assert.equal(config.indexOf(backupSection), config.indexOf(finalSection) - 1);
+  assert.ok(mcpSection);
+  assert.equal(config.indexOf(backupSection), config.indexOf(mcpSection) - 1);
   assert.deepEqual(backupSection.items.map(function(item) { return item.type; }), ['heading', 'settings_io']);
   backupItem = backupSection.items[1];
   assert.equal(backupItem.id, 'SettingsIo');
   assert.equal(backupItem.defaultValue, '');
   assert.ok(!('messageKey' in backupItem));
   assert.equal(backupSection.items[0].messageKey, undefined);
-  assert.deepEqual(finalSection.items.map(function(item) { return item.messageKey; }), [
+  assert.deepEqual(mcpSection.items.map(function(item) { return item.messageKey; }), [
     'McpServersJson',
     'McpDiscoveryTimeoutMs',
     'PluginSourcesJson',

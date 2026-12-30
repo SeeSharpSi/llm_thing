@@ -4,8 +4,8 @@ var test = require('node:test');
 var assert = require('node:assert/strict');
 var JSDOM = require('jsdom').JSDOM;
 var vm = require('node:vm');
-var component = require('../../src/pkjs/plugin_actions_component');
-var sourceComponent = require('../../src/pkjs/plugin_sources_component');
+var component = require('../legacy/plugin_actions_component');
+var sourceComponent = require('../legacy/plugin_sources_component');
 
 var actions = [
   { plugin: 'abcdefab-cdef-abcd-efab-cdefabcdefab', pluginName: 'Home <img src=x>', action: 'set_on', description: '<img src=x> Turn device on.', arguments: ['device_id', '<b>value</b>'] },

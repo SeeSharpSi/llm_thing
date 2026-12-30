@@ -1,53 +1,37 @@
 module.exports = [
   {
-    "type": "heading",
-    "defaultValue": "LLM Thing"
-  },
-  {
-    "type": "text",
-    "defaultValue": "Configure the OpenAI-compatible endpoint used by the phone. Built-in and MCP tools are called by the phone, so endpoints do not need native tool support."
+    "type": "settings_header"
   },
   {
     "type": "section",
     "items": [
       {
         "type": "heading",
-        "defaultValue": "Endpoint"
+        "defaultValue": "Providers"
+      },
+      {
+        "type": "providers_manager",
+        "messageKey": "ProvidersJson",
+        "defaultValue": "[]"
+      },
+      {
+        "type": "heading",
+        "defaultValue": "Model"
       },
       {
         "type": "input",
-        "messageKey": "Endpoint",
-        "label": "Endpoint URL",
-        "description": "Use a base URL ending in /v1 or a full API endpoint.",
-        "defaultValue": "https://api.openai.com/v1/responses",
-        "attributes": {
-          "type": "url",
-          "placeholder": "https://api.openai.com/v1/responses"
-        }
-      },
-      {
-        "type": "input",
-        "messageKey": "ApiKey",
-        "label": "API Key",
-        "defaultValue": "",
-        "attributes": {
-          "type": "password",
-          "placeholder": "sk-..."
-        }
-      },
-      {
-        "type": "model_selector",
         "messageKey": "Model",
-        "label": "Model",
         "defaultValue": "gpt-4.1-mini",
-        "placeholder": "gpt-4.1-mini",
-        "description": "Refresh models here, choose a model, then tap Save Settings."
+        "attributes": { "type": "hidden" }
       },
       {
-        "type": "input",
-        "messageKey": "ModelListJson",
-        "defaultValue": "",
-        "attributes": { "type": "hidden" }
+        "type": "model_choice",
+        "messageKey": "MainProviderId",
+        "providersKey": "ProvidersJson",
+        "modelKey": "Model",
+        "label": "Model",
+        "description": "",
+        "defaultValue": ""
       },
       {
         "type": "select",
@@ -78,7 +62,7 @@ module.exports = [
         "type": "input",
         "messageKey": "MaxOutputTokens",
         "label": "Max Output Tokens",
-        "description": "0 lets the model choose. >0 caps output length; may affect reasoning depth, keep 0 when reasoning matter.",
+        "description": "Leave at 0 for the model default. A low limit can cut answers short.",
         "defaultValue": 0,
         "attributes": {
           "type": "number",
@@ -141,11 +125,11 @@ module.exports = [
         "defaultValue": "Prompt"
       },
       {
-        "type": "input",
+        "type": "prompt_editor",
         "messageKey": "SystemPrompt",
-        "label": "System Prompt <button type=\"button\" aria-label=\"System prompt help\" title=\"System prompt help\" onclick=\"event.preventDefault(); event.stopPropagation(); alert('Use $DATETIME to insert the phone current date and time. Watch display currently supports bold Markdown only; italics and strikethrough are not rendered.'); return false;\" style=\"appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;vertical-align:middle;width:20px;min-width:20px;max-width:20px;height:20px;min-height:20px;max-height:20px;margin:0 0 2px 6px;border:1px solid #6b7788;border-radius:999px;background:linear-gradient(#ffffff,#e8edf4);color:#263241;font-size:12px;font-weight:700;line-height:20px;text-align:center;padding:0;box-shadow:0 1px 2px rgba(15,23,42,.18);\">?</button>",
-        "defaultValue": "You are a helpful assistant. Keep answers concise for a watch screen. Format your responses in markdown, but only use bold text and lists. The current date-time is $DATETIME.",
-        "description": "Use $DATETIME to insert the phone current date and time. Watch display supports bold Markdown only.",
+        "label": "System prompt",
+        "defaultValue": "You are a helpful assistant. Keep answers concise for a watch screen. The current date-time is $DATETIME.",
+        "description": "Use $DATETIME for your phone’s date and time. The watch supports bold text.",
         "attributes": {
           "placeholder": "System prompt, e.g. Today is $DATETIME."
         }
@@ -168,7 +152,7 @@ module.exports = [
         "type": "toggle",
         "messageKey": "ShowThinking",
         "label": "Show Thinking",
-        "description": "Responses API requests reasoning summaries. Chat completions show provider-visible reasoning fields or <think> blocks only.",
+        "description": "Show reasoning summaries when the provider supplies them.",
         "defaultValue": false
       },
       {
@@ -446,6 +430,165 @@ module.exports = [
         "type": "memory_manager",
         "messageKey": "MemoriesJson",
         "defaultValue": "[]"
+      }
+    ]
+  },
+  {
+    "type": "section",
+    "items": [
+      {
+        "type": "heading",
+        "defaultValue": "Experimental"
+      },
+      {
+        "type": "heading",
+        "defaultValue": "Audio"
+      },
+      {
+        "type": "toggle",
+        "messageKey": "AudioMode",
+        "label": "Direct Audio",
+        "description": "Send up to 30 seconds of watch audio directly to a model. This turns off custom transcription and text-to-speech. Allow microphone access in Pebble.",
+        "defaultValue": false
+      },
+      {
+        "type": "input",
+        "messageKey": "AudioModel",
+        "defaultValue": "",
+        "attributes": { "type": "hidden" }
+      },
+      {
+        "type": "provider_choice",
+        "messageKey": "AudioProviderId",
+        "providersKey": "ProvidersJson",
+        "modelKey": "AudioModel",
+        "label": "Audio model",
+        "description": "SELECT starts recording. Press again to send or BACK to discard. None keeps Pebble dictation.",
+        "allowNone": true,
+        "defaultValue": ""
+      },
+      {
+        "type": "toggle",
+        "messageKey": "SpokenReplies",
+        "label": "Spoken Replies",
+        "description": "Play replies from the direct audio model on the watch speaker.",
+        "defaultValue": false
+      },
+      {
+        "type": "input",
+        "messageKey": "AudioVoice",
+        "label": "Reply voice",
+        "description": "Leave blank for the default voice. Voice IDs vary by model. Clear this field when switching models.",
+        "defaultValue": ""
+      },
+      {
+        "type": "toggle",
+        "messageKey": "ConfirmPlayback",
+        "label": "Confirm Before Playing",
+        "description": "For all spoken replies, require SELECT to play. BACK skips. When off, spoken replies play automatically.",
+        "defaultValue": false
+      },
+      {
+        "type": "select",
+        "messageKey": "PlaybackVolume",
+        "label": "Speaker Volume",
+        "description": "Applies to speech only. Response Sound has a separate volume.",
+        "defaultValue": "45",
+        "options": [
+          {
+            "label": "15% (Very low)",
+            "value": "15"
+          },
+          {
+            "label": "30% (Low)",
+            "value": "30"
+          },
+          {
+            "label": "45% (default)",
+            "value": "45"
+          },
+          {
+            "label": "60% (High)",
+            "value": "60"
+          },
+          {
+            "label": "75% (Very high)",
+            "value": "75"
+          },
+          {
+            "label": "90% (Loud)",
+            "value": "90"
+          },
+          {
+            "label": "100% (Maximum)",
+            "value": "100"
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "defaultValue": "Transcription"
+      },
+      {
+        "type": "toggle",
+        "messageKey": "CustomTranscription",
+        "label": "Custom Transcription",
+        "description": "Transcribe watch recordings before sending the text to your chat model. This turns off Direct Audio.",
+        "defaultValue": false
+      },
+      {
+        "type": "input",
+        "messageKey": "TranscriptionModel",
+        "defaultValue": "",
+        "attributes": { "type": "hidden" }
+      },
+      {
+        "type": "provider_choice",
+        "messageKey": "TranscriptionProviderId",
+        "providersKey": "ProvidersJson",
+        "modelKey": "TranscriptionModel",
+        "label": "Transcription model",
+        "description": "Choose a model that supports /audio/transcriptions.",
+        "allowNone": true,
+        "defaultValue": ""
+      },
+      {
+        "type": "heading",
+        "defaultValue": "Text to Speech"
+      },
+      {
+        "type": "toggle",
+        "messageKey": "CustomTts",
+        "label": "Custom Text-to-Speech",
+        "description": "Read chat replies aloud on the watch. Works with custom transcription and turns off Direct Audio.",
+        "defaultValue": false
+      },
+      {
+        "type": "input",
+        "messageKey": "TtsModel",
+        "defaultValue": "",
+        "attributes": { "type": "hidden" }
+      },
+      {
+        "type": "provider_choice",
+        "messageKey": "TtsProviderId",
+        "providersKey": "ProvidersJson",
+        "modelKey": "TtsModel",
+        "label": "Speech model",
+        "description": "Choose a model that supports /audio/speech.",
+        "allowNone": true,
+        "defaultValue": ""
+      },
+      {
+        "type": "input",
+        "messageKey": "TtsPrompt",
+        "label": "Custom speech prompt",
+        "description": "Appended to the system prompt while Custom Text-to-Speech is on. For example: Keep replies short and easy to speak aloud.",
+        "defaultValue": "",
+        "attributes": {
+          "type": "text",
+          "placeholder": "Optional extra system prompt for spoken replies."
+        }
       }
     ]
   },

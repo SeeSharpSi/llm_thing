@@ -1,6 +1,6 @@
 module.exports = {
   name: 'settings_io',
-  template: '<div class="component component-settings-io"><p class="settings-io-help">Copy settings as JSON for backup, or paste a backup to restore values. API keys, MCP credentials, and Pebble Memory notes are not exported. Endpoint URLs are exported as entered. Review imported values, then tap Save Settings.</p><textarea class="settings-io-textarea" data-settings-json rows="8" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Backup JSON" placeholder="Settings JSON"></textarea><div class="settings-io-actions"><button type="button" class="settings-io-button" data-settings-export>Export &amp; Copy</button><button type="button" class="settings-io-button" data-settings-import>Import JSON</button></div><p class="settings-io-status" data-settings-status role="status" aria-live="polite"></p><input data-manipulator-target type="hidden" /></div>',
+  template: '<div class="component component-settings-io"><p class="settings-io-help">Copy settings as JSON for backup, or paste a backup to restore values. API keys, provider credentials, MCP credentials, and Pebble Memory notes are not exported. Endpoint URLs are exported as entered. Review imported values, then tap Save Settings.</p><textarea class="settings-io-textarea" data-settings-json rows="8" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Backup JSON" placeholder="Settings JSON"></textarea><div class="settings-io-actions"><button type="button" class="settings-io-button" data-settings-export>Export &amp; Copy</button><button type="button" class="settings-io-button" data-settings-import>Import JSON</button></div><p class="settings-io-status" data-settings-status role="status" aria-live="polite"></p><input data-manipulator-target type="hidden" /></div>',
   style: '.component-settings-io{padding:.9rem 1rem}.component-settings-io .settings-io-help{margin:.1rem 0 .7rem;color:#aeb9c7;font-size:.82rem;line-height:1.45}.component-settings-io .settings-io-textarea{display:block;box-sizing:border-box;width:100%;min-height:9rem;padding:.6rem .65rem;background:#0f1822;border:1px solid #405064;border-radius:.45rem;color:#f5f7fa;font:inherit;font-family:monospace;font-size:.8rem;line-height:1.4;resize:vertical}.component-settings-io .settings-io-textarea:focus{border-color:#f0a94b;box-shadow:0 0 0 2px rgba(240,169,75,.25);outline:0}.component-settings-io .settings-io-actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:.65rem}.component-settings-io .settings-io-button{flex:1 1 10rem;min-width:0;min-height:44px;margin:0;padding:.55rem .75rem;background:#263648;border:1px solid #52657b;border-radius:.45rem;color:#f5f7fa;font:inherit;font-weight:600;text-transform:none}.component-settings-io .settings-io-button[data-settings-export]{background:#f0a94b;border-color:#f0a94b;color:#17202a}.component-settings-io .settings-io-button:focus{border-color:#f0a94b;box-shadow:0 0 0 2px rgba(240,169,75,.25);outline:0}.component-settings-io .settings-io-status{min-height:1.3rem;margin:.55rem 0 0;color:#aeb9c7;font-size:.8rem;line-height:1.45}.component-settings-io .settings-io-error{color:#e6a9af}.component-settings-io .settings-io-ok{color:#b8d8a8}',
   manipulator: {
     get: function() {
@@ -25,7 +25,9 @@ module.exports = {
     var win = doc.defaultView || {};
     var textarea = root.querySelector('[data-settings-json]');
     var status = root.querySelector('[data-settings-status]');
-    var excludedKeys = ['ApiKey', 'ConfigAction', 'MemoriesJson', 'ModelListJson'];
+    var excludedKeys = ['ApiKey', 'AudioApiKey', 'TranscriptionApiKey', 'TtsApiKey',
+      'ProviderHeadersJson', 'AudioHeadersJson', 'TranscriptionHeadersJson', 'TtsHeadersJson',
+      'ProvidersJson', 'ConfigAction', 'MemoriesJson', 'ModelListJson'];
     var maxBytes = 512 * 1024;
     var clay = clayInstance || (utils && typeof utils.getAllItems === 'function' ? utils : null) || null;
 
@@ -475,7 +477,7 @@ module.exports = {
       Object.keys(settings).forEach(function(key) {
         var settingItem;
 
-        if (key === 'ApiKey') {
+        if (key === 'ApiKey' || key === 'AudioApiKey') {
           keptApiKey = true;
           return;
         }

@@ -346,6 +346,7 @@ test('syncWatchSettings sends normalized watch-facing dictionary', function() {
     ShowOutputContextSize: true,
     PreserveChats: true,
     StartDictationQuickLaunch: false,
+    PlaybackVolume: 90,
     TextColor: 1,
     BackgroundColor: 2,
     PromptBackgroundColor: 3,
@@ -354,6 +355,10 @@ test('syncWatchSettings sends normalized watch-facing dictionary', function() {
 
   assert.deepEqual(global.Pebble.messages[0], {
     FontSize: 24,
+    AudioMode: 0,
+    CustomTranscription: 0,
+    ConfirmPlayback: 0,
+    PlaybackVolume: 90,
     BuzzStrength: 2,
     SpeakerFeedbackEnabled: 1,
     ScrollLines: 4,
@@ -381,6 +386,7 @@ test('syncWatchSettings skips semantically unchanged settings and sends changed 
     ShowOutputContextSize: true,
     PreserveChats: true,
     StartDictationQuickLaunch: false,
+    PlaybackVolume: 90,
     TextColor: 1,
     BackgroundColor: 2,
     PromptBackgroundColor: 3,
@@ -398,6 +404,7 @@ test('syncWatchSettings skips semantically unchanged settings and sends changed 
     ShowOutputContextSize: 1,
     PreserveChats: 1,
     StartDictationQuickLaunch: 0,
+    PlaybackVolume: '90',
     TextColor: '1',
     BackgroundColor: '2',
     PromptBackgroundColor: '3',
@@ -405,14 +412,19 @@ test('syncWatchSettings skips semantically unchanged settings and sends changed 
   }), false);
   assert.equal(global.Pebble.messages.length, 1, 'normalized equivalent save does not transmit');
 
-  settings.FontSize = 28;
+  settings.PlaybackVolume = 60;
   assert.equal(watch.syncWatchSettings(settings), true);
   assert.equal(global.Pebble.messages.length, 2);
-  assert.equal(global.Pebble.messages[1].FontSize, 28);
+  assert.equal(global.Pebble.messages[1].PlaybackVolume, 60);
+
+  settings.FontSize = 28;
+  assert.equal(watch.syncWatchSettings(settings), true);
+  assert.equal(global.Pebble.messages.length, 3);
+  assert.equal(global.Pebble.messages[2].FontSize, 28);
 
   assert.equal(watch.syncWatchSettings(settings, true), true, 'startup force resends full snapshot for a new watch session');
-  assert.equal(global.Pebble.messages.length, 3);
-  assert.deepEqual(global.Pebble.messages[2], global.Pebble.messages[1]);
+  assert.equal(global.Pebble.messages.length, 4);
+  assert.deepEqual(global.Pebble.messages[3], global.Pebble.messages[2]);
 });
 
 test('failed watch settings send does not cache snapshot and later save retries it', function() {

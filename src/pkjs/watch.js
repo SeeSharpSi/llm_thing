@@ -2,8 +2,12 @@ var common = require('./settings');
 
 var CHUNK_SIZE = 400;
 var MAX_RESPONSE_CHARS = 6000;
+var MAX_MESSAGE_BYTES = 7500;
+var TRUNCATION_NOTICE = '\n\n[Truncated]';
 var MAX_SEND_ATTEMPTS = 3;
 var SEND_RETRY_DELAY_MS = 100;
+var SEND_WATCHDOG_MS = 5000;
+var PROVIDER_CHANGE_ERROR = 'Provider changed. Start a new request.';
 // Non-NUL style markers are stripped from display and drive watch-side fonts.
 var WATCH_BOLD_ON = '\u0001';
 var WATCH_BOLD_OFF = '\u0002';
@@ -21,8 +25,9 @@ var ACTION_APPROVAL_WIRE_FIXED_OVERHEAD_BYTES = 128;
 var s_health_info_request_id = 1;
 var s_send_queue = [];
 var s_stream = null;
-var s_metrics = null;
+var s_metrics = Object.create(null);
 var s_in_flight_send = null;
+var s_last_text_delivery = null;
 var s_last_watch_settings = null;
 var s_pending_watch_settings = null;
 var s_pending_watch_settings_force = false;
@@ -45,7 +50,8 @@ var s_progress = {
   activeToolExecutionIds: [],
   currentToolExecutionId: '',
   inputContextSize: '',
-  outputContextSize: ''
+  outputContextSize: '',
+  stoppedRequestId: null
 };
 
 function requestKey(requestId) {
@@ -63,6 +69,24 @@ function isCurrentRequest(requestId) {
 
 function isCurrentMessage(dict) {
   return !dictHasRequestId(dict) || isCurrentRequest(dict.RequestId);
+}
+
+function isFixedProviderChangeError(dict) {
+  var keys;
+  if (!dict || !dictHasRequestId(dict) || dict.ResponseError !== PROVIDER_CHANGE_ERROR ||
+      dict.RetryAvailable !== 0) {
+    return false;
+  }
+  keys = Object.keys(dict);
+  return keys.length === 3 && keys.indexOf('RequestId') !== -1 &&
+    keys.indexOf('ResponseError') !== -1 && keys.indexOf('RetryAvailable') !== -1;
+}
+
+function clearSendWatchdog(item) {
+  if (item && item.watchdog !== null && item.watchdog !== undefined) {
+    clearTimeout(item.watchdog);
+    item.watchdog = null;
+  }
 }
 
 function failSendItem(item, error) {
@@ -94,8 +118,12 @@ function isApprovalRequestActive(item) {
 
 function canSendItem(item) {
   if (item && item.dict.PastTransferId && item.dict.PastTransferId !== pastTransfer) { return false; }
-  if (isApprovalCancel(item)) { return true; }
   if (item && item.approvalRequest && !isApprovalRequestActive(item)) { return false; }
+  if (isApprovalCancel(item)) { return true; }
+  if (item && item.providerChangeError) {
+    return s_latest_request_id === null && !item.approvalRequest && !item.approvalCancel &&
+      isFixedProviderChangeError(item.dict);
+  }
   return !!item && isCurrentMessage(item.dict);
 }
 
@@ -204,7 +232,7 @@ function sendUtf8ChunkSequence(spec) {
     }, stepFailed);
   }
 
-  if (chunkIndex) { sendNext(); } else { sendMessage(spec.resetDict(), sendNext, stepFailed); }
+  if (chunkIndex || spec.skipReset) { sendNext(); } else { sendMessage(spec.resetDict(), sendNext, stepFailed); }
 }
 
 function abortXhrsForKey(key) {
@@ -309,12 +337,86 @@ function dropStaleQueuedMessages(requestId) {
   }
 }
 
+var audioReply = null;
+
+function setAudioReply(requestId, bytes) {
+  audioReply = { id: requestId, bytes: bytes, expires: Date.now() + 120000, standalone: false };
+}
+
+function deliverStandaloneAudioReply(requestId) {
+  var settings;
+  var queued;
+  if (!audioReply || Number(audioReply.id) !== Number(requestId) || !audioReply.standalone ||
+      audioReply.readySent || !isCurrentRequest(requestId) || Date.now() > audioReply.expires) {
+    return false;
+  }
+  if (!s_last_text_delivery || Number(s_last_text_delivery.id) !== Number(requestId)) {
+    return false;
+  }
+  settings = common.loadSettings();
+  queued = sendMessage({
+    RequestId: requestId,
+    AudioReply: audioReply.bytes.length,
+    ConfirmPlayback: settings.ConfirmPlayback ? 1 : 0,
+    PlaybackVolume: settings.PlaybackVolume
+  });
+  if (queued) {
+    audioReply.readySent = true;
+  }
+  return queued;
+}
+
+// Optional API for model/speech: store reply audio and send a standalone
+// {RequestId, AudioReply, ConfirmPlayback, PlaybackVolume} packet only while
+// requestId is current and after its text response has been delivered.
+function sendAudioReady(requestId, bytes) {
+  if (!isCurrentRequest(requestId) || !bytes || typeof bytes.length !== 'number' || bytes.length <= 0) {
+    return false;
+  }
+  audioReply = {
+    id: requestId,
+    bytes: bytes,
+    expires: Date.now() + 120000,
+    standalone: true,
+    readySent: false
+  };
+  deliverStandaloneAudioReply(requestId);
+  return true;
+}
+
+function sendAudioBlock(requestId, offset) {
+  if (!audioReply || Number(audioReply.id) !== Number(requestId) || !isCurrentRequest(requestId) ||
+      Date.now() > audioReply.expires || typeof offset !== 'number' ||
+      offset < 0 || offset % 1 || offset >= audioReply.bytes.length) { return; }
+  sendMessage({ RequestId: requestId, AudioOffset: offset,
+    AudioBytes: Array.prototype.slice.call(audioReply.bytes.subarray(offset, offset + 880)) });
+}
+
+function metricsFor(requestId) {
+  if (requestId === null || requestId === undefined) {
+    return null;
+  }
+  return s_metrics[requestKey(requestId)] || null;
+}
+
+function startMetrics(id) {
+  if (id === null || id === undefined) {
+    return;
+  }
+  s_metrics[requestKey(id)] = { id: id, start: Date.now(), messages: 0, depth: 0 };
+}
+
 function beginRequestLifecycle(requestId) {
   var key;
 
+  audioReply = null;
+  s_last_text_delivery = null;
+  discardStreamForLifecycle(requestId, { error: 'Stale request' });
   s_stream = null;
-  s_metrics = null;
   if (pastTransfer) { beginPastTransfer(null); }
+  if (s_progress.active) {
+    progressStop(s_progress.requestId);
+  }
   clearActionApprovalsForRequest(requestId, true);
   s_latest_request_id = requestId;
   for (key in s_active_xhrs) {
@@ -331,20 +433,24 @@ function beginRequestLifecycle(requestId) {
   processSendQueue();
 }
 
-function startMetrics(id) {
-  s_metrics = { id: id, start: Date.now(), messages: 0, depth: 0 };
-}
-
 function finishRequestLifecycle(requestId) {
-  if (s_metrics && s_metrics.id === requestId) {
-    common.logDebug('performance totalMs=' + (Date.now() - s_metrics.start) +
-      ' firstChunkAckMs=' + (s_metrics.first || 0) + ' messages=' + s_metrics.messages +
-      ' queuePeak=' + s_metrics.depth + ' transferMs=' + (s_metrics.transfer ? Date.now() - s_metrics.transfer : 0));
-    s_metrics = null;
+  var metrics = metricsFor(requestId);
+  progressStop(requestId);
+  if (metrics) {
+    common.logDebug('performance request=' + requestId +
+      ' totalMs=' + (Date.now() - metrics.start) +
+      ' firstChunkAckMs=' + (metrics.first || 0) + ' messages=' + metrics.messages +
+      ' queuePeak=' + metrics.depth + ' transferMs=' + (metrics.transfer ? Date.now() - metrics.transfer : 0));
+    delete s_metrics[requestKey(requestId)];
+  }
+  if (s_stream && Number(s_stream.id) === Number(requestId)) {
+    s_stream = null;
   }
   clearActionApprovalsForRequest(requestId, false);
   abortPluginActionHandlesForRequest(requestId);
-  delete s_active_xhrs[requestKey(requestId)];
+  if (!s_active_xhrs[requestKey(requestId)] || !s_active_xhrs[requestKey(requestId)].length) {
+    delete s_active_xhrs[requestKey(requestId)];
+  }
 }
 
 function cancelRequestLifecycle(requestId) {
@@ -356,8 +462,15 @@ function cancelRequestLifecycle(requestId) {
 
   key = requestKey(requestId);
   clearActionApprovalsForRequest(requestId, false);
+  discardStreamForLifecycle(requestId, { error: 'Request canceled' });
   s_stream = null;
-  s_metrics = null;
+  delete s_metrics[key];
+  if (s_last_text_delivery && Number(s_last_text_delivery.id) === Number(requestId)) {
+    s_last_text_delivery = null;
+  }
+  if (audioReply && Number(audioReply.id) === Number(requestId)) {
+    audioReply = null;
+  }
   s_latest_request_id = null;
   abortXhrsForKey(key);
   cancelHealthInfoForRequest(requestId);
@@ -405,15 +518,19 @@ function untrackXhr(requestId, request) {
   }
 }
 
-function handleSendFailure(item, error) {
-  if (s_in_flight_send !== item) { return; }
+function handleSendFailure(item, error, token) {
+  if (s_in_flight_send !== item ||
+      (token !== undefined && item.dispatchToken !== token)) {
+    return;
+  }
+  clearSendWatchdog(item);
   s_in_flight_send = null;
   if (item.settled) {
     processSendQueue();
     return;
   }
   if (item.snapshot && (!s_progress.active || s_send_queue.some(function(next) {
-    if (!next.snapshot || next.dict.RequestId !== item.dict.RequestId) { return false; }
+    if (!next.snapshot || Number(next.dict.RequestId) !== Number(item.dict.RequestId)) { return false; }
     if (item.dict.ProgressReset) { next.dict.ProgressReset = 1; }
     return true;
   }))) {
@@ -445,6 +562,8 @@ function handleSendFailure(item, error) {
 
 function processSendQueue() {
   var item;
+  var token;
+  var metrics;
 
   if (s_in_flight_send || !s_send_queue.length) {
     return;
@@ -463,36 +582,57 @@ function processSendQueue() {
     item = s_send_queue.shift();
   }
 
-  if (s_metrics && s_metrics.id === item.dict.RequestId) {
-    s_metrics.messages++;
-    s_metrics.depth = Math.max(s_metrics.depth, s_send_queue.length + 1);
-    if (item.dict.ResponseReset && !s_metrics.transfer) { s_metrics.transfer = Date.now(); }
+  metrics = metricsFor(item.dict.RequestId);
+  if (metrics) {
+    metrics.messages++;
+    metrics.depth = Math.max(metrics.depth, s_send_queue.length + 1);
+    if (item.dict.ResponseReset && !metrics.transfer) { metrics.transfer = Date.now(); }
   }
+  clearSendWatchdog(item);
+  token = (item.dispatchToken || 0) + 1;
+  item.dispatchToken = token;
   s_in_flight_send = item;
-  try { Pebble.sendAppMessage(item.dict, function() {
-    if (s_in_flight_send !== item) {
+  item.watchdog = setTimeout(function() {
+    item.watchdog = null;
+    if (s_in_flight_send !== item || item.dispatchToken !== token) {
       return;
     }
-    s_in_flight_send = null;
-    if (!item.settled) {
-      if (!canSendItem(item)) {
-        failSendItem(item, { error: 'Request canceled' });
-      } else {
-        if (s_metrics && item.dict.RequestId === s_metrics.id && item.dict.ResponseChunk && !s_metrics.first) {
-          s_metrics.first = Date.now() - s_metrics.start;
-        }
-        succeedSendItem(item);
+    common.logDebug('sendAppMessage watchdog timeout attempt=' + item.attempts);
+    handleSendFailure(item, { error: 'AppMessage timed out' }, token);
+  }, SEND_WATCHDOG_MS);
+  try {
+    Pebble.sendAppMessage(item.dict, function() {
+      if (s_in_flight_send !== item || item.dispatchToken !== token) {
+        return;
       }
-    }
-    processSendQueue();
-  }, function(e) { handleSendFailure(item, e); });
+      clearSendWatchdog(item);
+      s_in_flight_send = null;
+      if (!item.settled) {
+        if (!canSendItem(item)) {
+          failSendItem(item, { error: 'Request canceled' });
+        } else {
+          metrics = metricsFor(item.dict.RequestId);
+          if (metrics && item.dict.ResponseChunk && !metrics.first) {
+            metrics.first = Date.now() - metrics.start;
+          }
+          succeedSendItem(item);
+        }
+      }
+      processSendQueue();
+    }, function(e) {
+      if (senderTokenMatches(item, token)) {
+        handleSendFailure(item, e, token);
+      }
+    });
   } catch (sendError) {
-    if (item.approvalRequest || item.approvalCancel) { handleSendFailure(item, { error: 'send threw' }); }
-    else {
-      if (s_in_flight_send === item) { s_in_flight_send = null; }
-      throw sendError;
+    if (s_in_flight_send === item && item.dispatchToken === token) {
+      handleSendFailure(item, { error: 'send threw' }, token);
     }
   }
+}
+
+function senderTokenMatches(item, token) {
+  return s_in_flight_send === item && item.dispatchToken === token;
 }
 
 function discardQueued(predicate) {
@@ -504,8 +644,11 @@ function discardQueued(predicate) {
 }
 
 function sendMessage(dict, onSuccess, onFailure, sendOptions) {
+  var providerChangeError;
   sendOptions = sendOptions || {};
-  if (!isCurrentMessage(dict) && sendOptions.approvalCancel !== true) {
+  providerChangeError = sendOptions.providerChangeError === true &&
+    s_latest_request_id === null && isFixedProviderChangeError(dict);
+  if (!isCurrentMessage(dict) && sendOptions.approvalCancel !== true && !providerChangeError) {
     common.logDebug('dropping stale message request=' + dict.RequestId);
     if (onFailure) {
       onFailure({ error: 'Stale request' });
@@ -515,12 +658,13 @@ function sendMessage(dict, onSuccess, onFailure, sendOptions) {
 
   if (sendOptions.snapshot) {
     discardQueued(function(old, item) {
-      if (!item.snapshot || old.RequestId !== dict.RequestId) { return false; }
+      if (!item.snapshot || Number(old.RequestId) !== Number(dict.RequestId)) { return false; }
       if (old.ProgressReset) { dict.ProgressReset = 1; }
       return true;
     });
   }
-  var urgent = sendOptions.approvalRequest || sendOptions.approvalCancel || dict.ResponseReset ||
+  var urgent = sendOptions.approvalRequest || sendOptions.approvalCancel ||
+    sendOptions.providerChangeError || dict.ResponseReset ||
     dict.ResponseChunk !== undefined || dict.ResponseDone || dict.ResponseError;
   var position = s_send_queue.length;
   while (urgent && position && s_send_queue[position - 1].snapshot) { position -= 1; }
@@ -531,12 +675,31 @@ function sendMessage(dict, onSuccess, onFailure, sendOptions) {
     onFailure: onFailure,
     attempts: 1,
     retryTimer: null,
+    watchdog: null,
+    dispatchToken: 0,
     settled: false,
     approvalRequest: sendOptions.approvalRequest || null,
-    approvalCancel: sendOptions.approvalCancel === true
+    approvalCancel: sendOptions.approvalCancel === true,
+    providerChangeError: providerChangeError
   });
   processSendQueue();
   return true;
+}
+
+// Narrow post-cancel API: send the fixed terminal provider-change error for an
+// inactive request without making it current. Only this exact packet may pass
+// the stale queue guard while no request is active.
+function sendProviderChangeError(requestId) {
+  var dict;
+  if (!isStrictApprovalRequestId(requestId) || s_latest_request_id !== null) {
+    return false;
+  }
+  dict = {
+    RequestId: requestId,
+    ResponseError: PROVIDER_CHANGE_ERROR,
+    RetryAvailable: 0
+  };
+  return sendMessage(dict, null, null, { providerChangeError: true });
 }
 
 function isStrictApprovalRequestId(requestId) {
@@ -779,6 +942,10 @@ function buildWatchSettings(settings) {
     ShowOutputContextSize: normalized.ShowOutputContextSize ? 1 : 0,
     PreserveChats: normalized.PreserveChats ? 1 : 0,
     StartDictationQuickLaunch: normalized.StartDictationQuickLaunch ? 1 : 0,
+    AudioMode: normalized.AudioMode ? 1 : 0,
+    CustomTranscription: normalized.CustomTranscription ? 1 : 0,
+    ConfirmPlayback: normalized.ConfirmPlayback ? 1 : 0,
+    PlaybackVolume: normalized.PlaybackVolume,
     TextColor: colorValue(normalized.TextColor, common.DEFAULT_SETTINGS.TextColor),
     BackgroundColor: colorValue(normalized.BackgroundColor, common.DEFAULT_SETTINGS.BackgroundColor),
     PromptBackgroundColor: colorValue(normalized.PromptBackgroundColor, common.DEFAULT_SETTINGS.PromptBackgroundColor),
@@ -877,53 +1044,236 @@ function sendReset(requestId, onSuccess, onFailure) {
   sendMessage({ ResponseReset: 1, RequestId: requestId }, onSuccess, onFailure);
 }
 
-// Keep one preview chunk outstanding. The final formatted answer is authoritative:
-// continue from its acknowledged prefix or restart if formatting changed.
-function previewResponse(requestId, settings, text) {
-  if (!isCurrentRequest(requestId)) { return; }
-  if (!s_stream) {
-    progressStop(requestId);
-    s_stream = { id: requestId, sent: '', index: 0, busy: true };
-    sendReset(requestId, ready, failed);
-  } else if (!s_stream.busy && !s_stream.failed) {
-    ready();
-  }
+function newWatchStream(requestId) {
+  return {
+    id: requestId,
+    sent: '',
+    index: 0,
+    busy: false,
+    failed: false,
+    resetNeeded: true,
+    preview: null,
+    target: null,
+    finalRecord: null
+  };
+}
 
-  function failed() {
-    if (!s_stream || s_stream.id !== requestId) { return; }
-    s_stream.failed = true;
-    s_stream.busy = false;
-    if (s_stream.finish) { s_stream.finish(); }
+function discardStreamForLifecycle(requestId, error) {
+  var stream = s_stream;
+  if (!stream) {
+    return;
   }
+  s_stream = null;
+  if (stream.finalRecord) {
+    stream.finalRecord.cancel(error || { error: 'Request canceled' });
+  }
+  stream.preview = null;
+  stream.target = null;
+}
 
-  function ready() {
-    var stream = s_stream;
-    if (!stream || stream.id !== requestId || !isCurrentRequest(requestId)) { return; }
-    stream.busy = false;
-    if (stream.finish) { stream.finish(); return; }
-    var value = formatResponseForWatch(text, maxResponseCharsForFontSize(settings)).text;
-    if (value.indexOf(stream.sent) !== 0) { return; }
-    var chunk = nextUtf8Chunk(value, stream.sent.length, CHUNK_SIZE).text;
-    if (!chunk) { return; }
+function markTextDelivered(requestId) {
+  if (!isCurrentRequest(requestId)) {
+    return;
+  }
+  s_last_text_delivery = { id: requestId, at: Date.now() };
+  deliverStandaloneAudioReply(requestId);
+}
+
+function pumpStream(stream) {
+  var requestId;
+  var preview;
+  var target;
+  var chunk;
+
+  if (!stream || s_stream !== stream) {
+    return;
+  }
+  requestId = stream.id;
+  if (!isCurrentRequest(requestId)) {
+    return;
+  }
+  if (stream.busy) {
+    return;
+  }
+  if (stream.finalRecord) {
+    startFinalTransfer(stream, stream.finalRecord);
+    return;
+  }
+  if (stream.failed) {
+    return;
+  }
+  if (stream.preview) {
+    preview = stream.preview;
+    stream.preview = null;
+    target = formatResponseForWatch(preview.text, maxResponseCharsForFontSize(preview.settings)).text;
+    if (stream.sent && target.indexOf(stream.sent) !== 0) {
+      stream.sent = '';
+      stream.index = 0;
+      stream.resetNeeded = true;
+    }
+    stream.target = target;
+  }
+  if (stream.resetNeeded) {
     stream.busy = true;
-    sendMessage({ RequestId: requestId, ResponseChunkIndex: stream.index, ResponseChunk: chunk }, function() {
-      stream.sent += chunk;
-      stream.index++;
+    sendReset(requestId, function() {
+      if (s_stream !== stream || !isCurrentRequest(requestId)) { return; }
       stream.busy = false;
-      if (stream.finish) { stream.finish(); }
-    }, failed);
+      stream.resetNeeded = false;
+      stream.failed = false;
+      pumpStream(stream);
+    }, function() {
+      if (s_stream !== stream || !isCurrentRequest(requestId)) { return; }
+      stream.busy = false;
+      stream.failed = true;
+      stream.resetNeeded = true;
+      if (stream.finalRecord) { startFinalTransfer(stream, stream.finalRecord); }
+    });
+    return;
   }
+  if (!stream.target || stream.target.length <= stream.sent.length) {
+    return;
+  }
+  if (stream.target.indexOf(stream.sent) !== 0) {
+    stream.sent = '';
+    stream.index = 0;
+    stream.resetNeeded = true;
+    pumpStream(stream);
+    return;
+  }
+  chunk = nextUtf8Chunk(stream.target, stream.sent.length, CHUNK_SIZE).text;
+  if (!chunk) {
+    return;
+  }
+  stream.busy = true;
+  sendMessage({
+    RequestId: requestId,
+    ResponseChunkIndex: stream.index,
+    ResponseChunk: chunk
+  }, function() {
+    if (s_stream !== stream || !isCurrentRequest(requestId)) { return; }
+    stream.sent += chunk;
+    stream.index += 1;
+    stream.busy = false;
+    pumpStream(stream);
+  }, function() {
+    if (s_stream !== stream || !isCurrentRequest(requestId)) { return; }
+    stream.busy = false;
+    stream.failed = true;
+    stream.resetNeeded = true;
+    if (stream.finalRecord) { startFinalTransfer(stream, stream.finalRecord); }
+  });
+}
+
+// Coalesce streamed previews while a send is in flight, resume from the last
+// acknowledged prefix, and defer to the authoritative final response on failure.
+function previewResponse(requestId, settings, text) {
+  var stream;
+  if (!isCurrentRequest(requestId)) { return; }
+  stream = s_stream && Number(s_stream.id) === Number(requestId) ? s_stream : null;
+  if (!stream) {
+    if (s_stream) { discardStreamForLifecycle(requestId, { error: 'Stale request' }); }
+    progressStop(requestId);
+    stream = newWatchStream(requestId);
+    s_stream = stream;
+  }
+  if (stream.finalRecord) {
+    return;
+  }
+  stream.preview = { settings: settings, text: String(text || '') };
+  pumpStream(stream);
+}
+
+function startFinalTransfer(stream, record) {
+  var requestId = record.requestId;
+  var value = record.value;
+  var resume;
+  var offset;
+  var chunkIndex;
+  var skipReset;
+
+  if (!record || record.started || record.completed) {
+    return;
+  }
+  if (!isCurrentRequest(requestId)) {
+    record.cancel({ error: 'Stale request' });
+    return;
+  }
+  if (stream && stream.busy) {
+    return;
+  }
+  record.started = true;
+  resume = stream && !stream.failed && !stream.resetNeeded &&
+    value.indexOf(stream.sent) === 0 ? stream : null;
+  offset = resume ? resume.sent.length : 0;
+  chunkIndex = resume ? resume.index : 0;
+  skipReset = !!resume && !resume.sent && chunkIndex === 0;
+  if (stream) {
+    stream.preview = null;
+    stream.target = null;
+  }
+  sendUtf8ChunkSequence({
+    offset: offset,
+    chunkIndex: chunkIndex,
+    skipReset: skipReset,
+    text: value,
+    resetDict: function() {
+      return { ResponseReset: 1, RequestId: requestId };
+    },
+    chunkDict: function(chunkText, index) {
+      return {
+        ResponseChunk: chunkText,
+        ResponseChunkIndex: index,
+        RequestId: requestId
+      };
+    },
+    doneDict: record.includeDone ? function() {
+      var done = { ResponseDone: 1, RequestId: requestId };
+      if (audioReply && Number(audioReply.id) === Number(requestId) && !audioReply.standalone) {
+        var currentSettings = common.loadSettings();
+        done.AudioReply = audioReply.bytes.length;
+        done.ConfirmPlayback = currentSettings.ConfirmPlayback ? 1 : 0;
+        done.PlaybackVolume = currentSettings.PlaybackVolume;
+      }
+      return done;
+    } : null,
+    onSuccess: function() {
+      if (record.completed) { return; }
+      if (record.includeDone) {
+        markTextDelivered(requestId);
+      }
+      record.complete(null);
+    },
+    onTransferFailure: record.onTransferFailure,
+    onFailure: record.fail
+  });
 }
 
 function sendWatchText(requestId, text, includeDone, onDone, onTransferFailure) {
-  var completed = false;
   var value = String(text || '');
+  var stream = s_stream && Number(s_stream.id) === Number(requestId) ? s_stream : null;
+  var record = {
+    requestId: requestId,
+    value: value,
+    includeDone: includeDone,
+    onDone: onDone,
+    onTransferFailure: onTransferFailure,
+    started: false,
+    completed: false,
+    complete: null,
+    cancel: null,
+    fail: null
+  };
+  var completed = false;
 
   function complete(error) {
-    if (completed) {
+    if (completed || record.completed) {
       return;
     }
     completed = true;
+    record.completed = true;
+    if (stream && stream.finalRecord === record && s_stream === stream) {
+      s_stream = null;
+    }
     if (onDone) {
       onDone(error || null);
     }
@@ -933,6 +1283,9 @@ function sendWatchText(requestId, text, includeDone, onDone, onTransferFailure) 
     var message = 'Response transfer failed. Try again.';
     var retryAvailable = false;
 
+    if (completed || record.completed) {
+      return;
+    }
     if (!isCurrentRequest(requestId)) {
       complete(error || new Error(message));
       return;
@@ -951,36 +1304,20 @@ function sendWatchText(requestId, text, includeDone, onDone, onTransferFailure) 
     });
   }
 
-  var stream = s_stream && s_stream.id === requestId ? s_stream : null;
-  if (stream && stream.busy) {
-    stream.finish = function() { sendWatchText(requestId, text, includeDone, onDone, onTransferFailure); };
+  record.complete = complete;
+  record.cancel = complete;
+  record.fail = fail;
+
+  if (stream) {
+    if (stream.finalRecord && stream.finalRecord !== record) {
+      stream.finalRecord.cancel({ error: 'Superseded' });
+    }
+    stream.finalRecord = record;
+    stream.preview = null;
+    startFinalTransfer(stream, record);
     return;
   }
-  if (stream) { s_stream = null; }
-  if (stream && (stream.failed || value.indexOf(stream.sent) !== 0)) { stream = null; }
-  sendUtf8ChunkSequence({
-    offset: stream ? stream.sent.length : 0,
-    chunkIndex: stream ? stream.index : 0,
-    text: value,
-    resetDict: function() {
-      return { ResponseReset: 1, RequestId: requestId };
-    },
-    chunkDict: function(chunkText, chunkIndex) {
-      return {
-        ResponseChunk: chunkText,
-        ResponseChunkIndex: chunkIndex,
-        RequestId: requestId
-      };
-    },
-    doneDict: includeDone ? function() {
-      return { ResponseDone: 1, RequestId: requestId };
-    } : null,
-    onSuccess: function() {
-      complete(null);
-    },
-    onTransferFailure: onTransferFailure,
-    onFailure: fail
-  });
+  startFinalTransfer(null, record);
 }
 
 var pastTransfer = null;
@@ -1114,11 +1451,28 @@ function readOutputStyles(text) {
   return state;
 }
 
-function createBoundedOutput(limit) {
+function utf8ByteLength(value) {
+  var text = String(value || '');
+  var bytes = 0;
+  var i = 0;
+  var width;
+  var point;
+
+  while (i < text.length) {
+    point = codePointAt(text, i);
+    bytes += point.width === 2 ? 4 : utf8BytesForCodePoint(point.text.charCodeAt(0));
+    i += point.width;
+  }
+  return bytes;
+}
+
+function createBoundedOutput(limit, options) {
   var text = '';
   var truncated = false;
   var bytes = 0;
   var styles = { bold: false, prompt: false, small: false };
+  var omitNotice = !!(options && options.omitNotice);
+  var maxBytes = options && options.maxBytes !== undefined ? options.maxBytes : MAX_MESSAGE_BYTES;
 
   limit = Math.min(limit, MAX_RESPONSE_CHARS);
 
@@ -1129,7 +1483,7 @@ function createBoundedOutput(limit) {
     // Leave space for the watch prompt, style closers and truncation notice.
     // append receives exactly one Unicode scalar or a single style marker.
     bytes += value.length === 2 ? 4 : utf8BytesForCodePoint(value.charCodeAt(0));
-    if (bytes > 7500 || text.length + value.length > limit) {
+    if (bytes > maxBytes || text.length + value.length > limit) {
       truncated = true;
       return false;
     }
@@ -1166,7 +1520,7 @@ function createBoundedOutput(limit) {
   }
 
   function finish() {
-    var notice = '\n\n[Truncated]';
+    var notice = omitNotice ? '' : TRUNCATION_NOTICE;
     var prefix = text;
     var state;
     var closers;
@@ -1285,11 +1639,121 @@ function formatSegment(rawText, role, output, separator) {
   };
 }
 
-function formatResponseForWatch(text, limit) {
+function formatAnswerPriorityResponse(value, limit) {
+  var prefix = 'Thinking:\n';
+  var answerMarker = '\n\nAnswer:\n';
+  var answerIndex;
+  var thinkingRaw;
+  var answerRaw;
+  var probe;
+  var probeResult;
+  var answerText;
+  var answerBytes;
+  var remainingChars;
+  var remainingBytes;
+  var thinkingOutput;
+  var thinkingResult;
+  var thinkingText;
+  var notice = TRUNCATION_NOTICE;
+  var combined;
+
+  if (value.substring(0, prefix.length) !== prefix) {
+    return null;
+  }
+  answerIndex = value.indexOf(answerMarker, prefix.length);
+  if (answerIndex === -1) {
+    return null;
+  }
+  thinkingRaw = value.substring(prefix.length, answerIndex);
+  answerRaw = value.substring(answerIndex + answerMarker.length);
+
+  probe = createBoundedOutput(limit, { omitNotice: true });
+  formatSegment(answerRaw, 'assistant', probe, '');
+  probeResult = probe.finish();
+  if (probeResult.truncated) {
+    var answerOutput = createBoundedOutput(limit);
+    formatSegment(answerRaw, 'assistant', answerOutput, '');
+    probeResult = answerOutput.finish();
+    return {
+      text: probeResult.text,
+      truncated: true,
+      displayTruncated: true,
+      reasoningTrimmed: thinkingRaw.length > 0,
+      answerTruncated: true
+    };
+  }
+
+  answerText = probeResult.text;
+  answerBytes = utf8ByteLength(answerText);
+  remainingChars = limit - answerMarker.length - answerText.length - notice.length;
+  remainingBytes = MAX_MESSAGE_BYTES - utf8ByteLength(answerMarker) - answerBytes -
+    utf8ByteLength(notice) - 3;
+  if (remainingChars >= prefix.length + 2 && remainingBytes >= 12) {
+    thinkingOutput = createBoundedOutput(remainingChars, {
+      omitNotice: true,
+      maxBytes: remainingBytes
+    });
+    formatSegment(prefix + thinkingRaw, 'assistant', thinkingOutput, '');
+    thinkingResult = thinkingOutput.finish();
+    thinkingText = thinkingResult.text;
+    combined = thinkingText + answerMarker + answerText + notice;
+    if (combined.length <= limit && utf8ByteLength(combined) <= MAX_MESSAGE_BYTES) {
+      return {
+        text: combined,
+        truncated: true,
+        displayTruncated: true,
+        reasoningTrimmed: true,
+        answerTruncated: false
+      };
+    }
+  }
+
+  combined = answerText + notice;
+  if (combined.length <= limit && utf8ByteLength(combined) <= MAX_MESSAGE_BYTES) {
+    return {
+      text: combined,
+      truncated: true,
+      displayTruncated: true,
+      reasoningTrimmed: thinkingRaw.length > 0,
+      answerTruncated: false
+    };
+  }
+  var fallbackOutput = createBoundedOutput(limit);
+  formatSegment(answerRaw, 'assistant', fallbackOutput, '');
+  var fallbackResult = fallbackOutput.finish();
+  return {
+    text: fallbackResult.text,
+    truncated: true,
+    displayTruncated: true,
+    reasoningTrimmed: thinkingRaw.length > 0,
+    answerTruncated: true
+  };
+}
+
+function formatResponseForWatch(text, limit, options) {
   var output = createBoundedOutput(limit);
+  var value = stripWatchMarkers(text);
+  var result;
+  var assisted;
+  var generationTruncated = !!(options && options.generationTruncated);
 
   formatSegment(text, 'assistant', output, '');
-  return output.finish();
+  result = output.finish();
+  if (result.truncated) {
+    assisted = formatAnswerPriorityResponse(value, limit);
+    if (assisted) {
+      result = assisted;
+    } else {
+      result.reasoningTrimmed = false;
+      result.answerTruncated = true;
+    }
+  } else {
+    result.reasoningTrimmed = false;
+    result.answerTruncated = false;
+  }
+  result.displayTruncated = result.truncated === true;
+  result.generationTruncated = generationTruncated;
+  return result;
 }
 
 function formatSavedChatTranscript(chat, settings) {
@@ -1378,7 +1842,12 @@ function formatProgressHistory(items) {
 }
 
 function sendProgressState(requestId, current, detail, reset, onDone) {
-  var dict = {
+  var dict;
+  if (!isCurrentRequest(requestId) || !s_progress.active ||
+      Number(s_progress.requestId) !== Number(requestId)) {
+    return false;
+  }
+  dict = {
     RequestId: requestId,
     ProgressText: boundedText(sanitizeProgressLine(current) || 'thinking', 80),
     ProgressDetail: boundedText(detail || '', 160),
@@ -1387,12 +1856,17 @@ function sendProgressState(requestId, current, detail, reset, onDone) {
     ProgressOutputContextSize: boundedText(s_progress.outputContextSize || '', 24)
   };
 
-  if (s_metrics && s_metrics.id === requestId) { dict.PerformanceDiagnostics = 1; }
+  if (metricsFor(requestId)) { dict.PerformanceDiagnostics = 1; }
   if (reset) {
     dict.ProgressReset = 1;
   }
 
-  sendMessage(dict, onDone, null, { snapshot: true });
+  return sendMessage(dict, onDone, null, { snapshot: true });
+}
+
+function progressCanAutoStart(requestId) {
+  return s_progress.stoppedRequestId === null ||
+    Number(s_progress.stoppedRequestId) !== Number(requestId);
 }
 
 function progressStart(requestId, current, detail) {
@@ -1401,6 +1875,7 @@ function progressStart(requestId, current, detail) {
   }
 
   s_progress.requestId = requestId;
+  s_progress.stoppedRequestId = null;
   s_progress.active = true;
   s_progress.current = sanitizeProgressLine(current) || 'thinking';
   s_progress.detail = detail || '';
@@ -1453,7 +1928,10 @@ function progressToolStart(requestId, current, detail, toolExecutionId, historyL
   title = sanitizeProgressLine(current) || 'thinking';
   history = sanitizeProgressLine(historyLabel) || title;
 
-  if (!s_progress.active || s_progress.requestId !== requestId) {
+  if (!s_progress.active || Number(s_progress.requestId) !== Number(requestId)) {
+    if (!progressCanAutoStart(requestId)) {
+      return;
+    }
     progressStart(requestId, title, detail);
   }
 
@@ -1492,7 +1970,10 @@ function progressSet(requestId, current, detail) {
   current = sanitizeProgressLine(current) || 'thinking';
   detail = detail || '';
 
-  if (!s_progress.active || s_progress.requestId !== requestId) {
+  if (!s_progress.active || Number(s_progress.requestId) !== Number(requestId)) {
+    if (!progressCanAutoStart(requestId)) {
+      return;
+    }
     progressStart(requestId, current, detail);
     return;
   }
@@ -1514,7 +1995,7 @@ function progressSetContextSizes(requestId, inputText, outputText) {
   inputText = inputText || '';
   outputText = outputText || '';
 
-  if (!s_progress.active || s_progress.requestId !== requestId) {
+  if (!s_progress.active || Number(s_progress.requestId) !== Number(requestId)) {
     return;
   }
 
@@ -1533,7 +2014,8 @@ function progressDone(requestId, current, detail, toolExecutionId) {
   var entry;
   var active;
 
-  if (!isCurrentRequest(requestId) || !s_progress.active || s_progress.requestId !== requestId) {
+  if (!isCurrentRequest(requestId) || !s_progress.active ||
+      Number(s_progress.requestId) !== Number(requestId)) {
     return;
   }
 
@@ -1577,10 +2059,14 @@ function progressDone(requestId, current, detail, toolExecutionId) {
 
 function progressStop(requestId) {
   if (Number(s_progress.requestId) !== Number(requestId)) {
+    s_progress.stoppedRequestId = requestId;
     return;
   }
 
-  discardQueued(function(dict, item) { return item.snapshot && dict.RequestId === requestId; });
+  discardQueued(function(dict, item) {
+    return item.snapshot && Number(dict.RequestId) === Number(requestId);
+  });
+  s_progress.stoppedRequestId = requestId;
   s_progress.active = false;
   s_progress.current = '';
   s_progress.detail = '';
@@ -1609,7 +2095,9 @@ function sendError(requestId, message, onDone, retryAvailable) {
   }
 
   progressStop(requestId);
-  if (s_stream && s_stream.id === requestId) { s_stream = null; }
+  if (s_stream && Number(s_stream.id) === Number(requestId)) {
+    discardStreamForLifecycle(requestId, { error: message || 'Response error' });
+  }
   common.logDebug('watch error request=' + requestId);
   sendReset(requestId, function() {
     sendMessage({
@@ -1622,17 +2110,33 @@ function sendError(requestId, message, onDone, retryAvailable) {
   }, complete);
 }
 
-function sendResponse(requestId, settings, text, onDone, onTransferFailure) {
-  var formatted = formatResponseForWatch(text, maxResponseCharsForFontSize(settings));
+function sendResponse(requestId, settings, text, onDone, onTransferFailure, options) {
+  var generationOptions = typeof options === 'boolean' ? { generationTruncated: options } : options;
+  var limit = maxResponseCharsForFontSize(settings);
+  var formatted = formatResponseForWatch(text, limit, generationOptions);
+  var metadata = {
+    displayTruncated: formatted.displayTruncated === true,
+    generationTruncated: formatted.generationTruncated === true,
+    reasoningTrimmed: formatted.reasoningTrimmed === true,
+    answerTruncated: formatted.answerTruncated === true
+  };
 
-  common.logDebug('send response request=' + requestId + ' chars=' + formatted.text.length + ' limit=' + maxResponseCharsForFontSize(settings) + ' truncated=' + (formatted.truncated ? 1 : 0));
-  sendPreparedResponse(requestId, formatted.text, onDone, onTransferFailure);
+  common.logDebug('send response request=' + requestId + ' chars=' + formatted.text.length +
+    ' limit=' + limit + ' truncated=' + (formatted.displayTruncated ? 1 : 0) +
+    ' displayTruncated=' + (formatted.displayTruncated ? 1 : 0) +
+    ' generationTruncated=' + (formatted.generationTruncated ? 1 : 0) +
+    ' reasoningTrimmed=' + (formatted.reasoningTrimmed ? 1 : 0));
+  sendPreparedResponse(requestId, formatted.text, onDone, onTransferFailure, metadata);
 }
 
-function sendPreparedResponse(requestId, text, onDone, onTransferFailure) {
+function sendPreparedResponse(requestId, text, onDone, onTransferFailure, metadata) {
   progressStop(requestId);
   common.logDebug('send prepared response request=' + requestId + ' chars=' + String(text || '').length);
-  sendWatchText(requestId, text, true, onDone, onTransferFailure);
+  sendWatchText(requestId, text, true, function(error) {
+    if (onDone) {
+      onDone(error || null, metadata || null);
+    }
+  }, onTransferFailure);
 }
 
 function requestHealthInfo(query, requestId, callback) {
@@ -1716,6 +2220,9 @@ function handleHealthInfoResponse(dict) {
 }
 
 module.exports = {
+  setAudioReply: setAudioReply,
+  sendAudioReady: sendAudioReady,
+  sendAudioBlock: sendAudioBlock,
   dictHasRequestId: dictHasRequestId,
   isCurrentRequest: isCurrentRequest,
   beginRequestLifecycle: beginRequestLifecycle,
@@ -1724,6 +2231,8 @@ module.exports = {
   trackXhr: trackXhr,
   untrackXhr: untrackXhr,
   sendMessage: sendMessage,
+  sendProviderChangeError: sendProviderChangeError,
+  buildWatchSettings: buildWatchSettings,
   syncWatchSettings: syncWatchSettings,
   progressStart: progressStart,
   progressToolStart: progressToolStart,
@@ -1734,6 +2243,7 @@ module.exports = {
   sendError: sendError,
   startMetrics: startMetrics,
   previewResponse: previewResponse,
+  formatResponseForWatch: formatResponseForWatch,
   sendResponse: sendResponse,
   sendPreparedResponse: sendPreparedResponse,
   beginPastTransfer: beginPastTransfer,

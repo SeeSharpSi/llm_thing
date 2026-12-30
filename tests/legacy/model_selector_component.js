@@ -1,5 +1,5 @@
 var settingsTheme = require('./settings_theme');
-var discovery = require('./model_discovery');
+var discovery = require('../../src/pkjs/model_discovery');
 
 module.exports = {
   name: 'model_selector',
@@ -13,6 +13,7 @@ module.exports = {
     modelsStatus: ''
   },
   manipulator: {
+    parseHeaders: require('../../src/pkjs/provider_headers'),
     deriveModelsUrl: discovery.deriveModelsUrl,
     normalizeModels: discovery.normalizeModels,
     get: function() {
@@ -137,9 +138,13 @@ module.exports = {
       var key = clay.getItemByMessageKey('ApiKey');
       var url = item.deriveModelsUrl(endpoint.get());
       var credential = trim(key.get());
+      var field = clay.getItemByMessageKey('ProviderHeadersJson');
+      var raw = field && field.get();
+      var headers = item.parseHeaders(raw, endpoint.get());
       var request = null;
       if (active) { return; }
-      if (!url || !credential) {
+      if (headers.error) { setStatus(headers.error); return; }
+      if (!url || (!credential && !headers.rows.length)) {
         setStatus(!url ? 'Enter a base URL ending in /v1 or a full API endpoint.' : 'Enter an API key first.');
         return;
       }
@@ -161,11 +166,13 @@ module.exports = {
         active = request;
         request.open('GET', url, true);
         request.timeout = 15000;
-        request.setRequestHeader('Authorization', 'Bearer ' + credential);
+        if (credential) { request.setRequestHeader('Authorization', 'Bearer ' + credential); }
+        headers.rows.forEach(function(row) { request.setRequestHeader(row.name, row.value); });
         request.onload = function() {
           var models;
           if (active !== request) { return; }
-          if (url !== item.deriveModelsUrl(endpoint.get()) || credential !== trim(key.get())) {
+          if (url !== item.deriveModelsUrl(endpoint.get()) || credential !== trim(key.get()) ||
+              (field && raw !== field.get())) {
             item.invalidateModels('Endpoint or key changed. Refresh models again.');
             return;
           }
@@ -175,7 +182,7 @@ module.exports = {
             return;
           }
           try { models = item.normalizeModels(JSON.parse(request.responseText).data); }
-          catch (e) { finish('Expected a JSON model list. Check the endpoint.'); return; }
+          catch (e) { finish('Expected a JSON model list. Check the endpoint.', headers.rows.length > 0); return; }
           if (!models.length) { finish('No chat models found. Enter a custom model.'); return; }
           finish();
           item.renderModels(models);
@@ -224,6 +231,7 @@ module.exports = {
       clay.on(clay.EVENTS.AFTER_BUILD, function() {
         var endpointItem = clay.getItemByMessageKey('Endpoint');
         var apiKeyItem = clay.getItemByMessageKey('ApiKey');
+        var headersItem = clay.getItemByMessageKey('ProviderHeadersJson');
         var invalidate = function() {
           item.invalidateModels('Endpoint or API key changed. Refresh models for this account.');
         };
@@ -236,6 +244,7 @@ module.exports = {
         if (apiKeyItem && apiKeyItem.on) {
           apiKeyItem.on('change', invalidate);
         }
+        if (headersItem && headersItem.on) { headersItem.on('change', invalidate); }
       });
     }
 
